@@ -9,7 +9,7 @@ Chatterbox is a terminal-based XMPP (Extensible Messaging and Presence Protocol)
 The application follows a modular, asynchronous, and event-driven architecture:
 
 *   **Asynchronous:** Built upon the `tokio` runtime, enabling non-blocking I/O for network operations (XMPP) and UI responsiveness.
-*   **Modular:** Code is organized into distinct modules based on functionality (UI, XMPP communication, data models, utilities, credentials, encryption). The XMPP module itself is further subdivided based on specific XMPP Extension Protocols (XEPs).
+*   **Modular:** Code is in distinct modules based on functionality (UI, XMPP communication, data models, utilities, credentials, encryption). The XMPP module itself is further subdivided based on specific XMPP Extension Protocols (XEPs).
 *   **Event-Driven:** The main application loop reacts to events originating from user input (via `crossterm`), the XMPP client (incoming messages, presence changes, receipts), and internal timers (e.g., for typing status).
     The TUI loop blocks on `tokio::select!` instead of continuously polling and redrawing.
 *   **Terminal UI (TUI):** Uses the `ratatui` library (and `crossterm` backend) to render the user interface directly in the terminal.
@@ -84,7 +84,7 @@ The application follows a modular, asynchronous, and event-driven architecture:
 *   **Service Discovery (XEP-0030):** Queries server and peer capabilities on connect.
 *   **OMEMO Encryption (XEP-0384):** End-to-end encryption for messages (implementation details in `omemo/`).
 *   **Local Message Persistence:** SQLite-backed per-account message storage for instant history access offline.
-*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`) that restricts filesystem access to the app's data directories and the network. On Linux, `birdcage` (Landlock + seccomp) is used instead.
+*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`). On Linux, `birdcage` uses namespaces and seccomp to provide isolation.
 
 ## 5. Concurrency and State Management
 
@@ -300,7 +300,7 @@ The current `main.rs` path uses `XMPPClient`, `transport.rs`, and `event_loop.rs
 
 ## 11. Sandbox File-Access Policy
 
-The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. Both platforms use a re-exec model: the parent process sets a marker env-var and spawns itself under the sandbox, then exits with the child's status. Set `CHATTERBOX_NO_SANDBOX=1` to disable.
+The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. Both platforms use a re-exec model: the parent process sets a marker env-var and spawns itself under the sandbox, then exits with the child's status. On Linux, startup relies on Birdcage. If setup fails, the app does not start unconfined. Use `--no-sandbox` or set `CHATTERBOX_NO_SANDBOX=1` to opt out.
 
 ### Read-only paths
 

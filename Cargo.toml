@@ -75,7 +75,7 @@ proptest = "1"
 [build-dependencies]
 regex = "1.11.1"
 
-# Linux uses birdcage (Landlock + seccomp); macOS uses a hand-written Seatbelt
-# profile via sandbox_init directly (see src/sandbox.rs).
+# Linux uses birdcage (namespaces + seccomp); macOS uses a hand-written Seatbelt
+# profile via sandbox-exec (see src/sandbox.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
 birdcage = "0.8.1"

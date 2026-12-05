@@ -1,4 +1,4 @@
-//! Startup filesystem sandbox (best-effort).
+//! Startup filesystem sandbox.
 
 //! Confines the process so it can only touch its own data directories, system
 //! libraries, and the network. Everything else in the user's home — documents,
@@ -13,8 +13,8 @@
 //!   CoreFoundation/Security — neither of which birdcage's profile can express.
 //!   The base profile keeps `mach`/`ipc` open, so DNS (`mDNSResponder`) and TLS
 //!   trust evaluation (`securityd`/`trustd`) keep working.
-//! - **Linux**: `birdcage` (Landlock + seccomp). birdcage has no in-process
-//!   lock, so we re-exec a confined copy of ourselves as the sandboxee.
+//! - **Linux**: `birdcage` re-execs the app in Linux namespaces with a
+//!   restricted filesystem and a seccomp filter.
 
 //! Set `CHATTERBOX_NO_SANDBOX=1` to disable (e.g. to diagnose a denial via
 //! `log show --last 2m --predicate 'sender == "Sandbox"' | grep deny`).
@@ -28,11 +28,12 @@ const DISABLE_VAR: &str = "CHATTERBOX_NO_SANDBOX";
 /// and the network. `allow_dirs` must already exist on disk.
 ///
 /// On macOS and Linux this re-execs a sandboxed child and, on success, exits
-/// with the child's status (so it does not return). On unsupported platforms, or
-/// on any setup failure, it warns and returns so the app still runs (fail-open).
+/// with the child's status (so it does not return). Linux requires successful
+/// sandbox setup unless explicitly opted out. macOS setup errors and unsupported
+/// platforms warn and continue unconfined.
 pub fn install_and_reexec(allow_dirs: &[PathBuf], disabled: bool) {
     if disabled || std::env::var_os(DISABLE_VAR).is_some() {
-        eprintln!("chatterbox: sandbox disabled via {DISABLE_VAR}");
+        eprintln!("chatterbox: sandbox explicitly disabled");
         return;
     }
 
@@ -183,10 +184,14 @@ mod linux {
         }
         match try_reexec(allow_dirs) {
             Ok(code) => std::process::exit(code),
-            Err(e) => eprintln!(
-                "chatterbox: WARNING — could not enable sandbox ({e}); running WITHOUT \
-                 filesystem isolation. Set CHATTERBOX_NO_SANDBOX=1 to silence."
-            ),
+            Err(e) => {
+                eprintln!("chatterbox: ERROR — could not enable sandbox ({e:#}).");
+                eprintln!(
+                    "  If you intend to run without filesystem isolation, use --no-sandbox \
+                     or set CHATTERBOX_NO_SANDBOX=1."
+                );
+                std::process::exit(1);
+            }
         }
     }
 
@@ -253,13 +258,14 @@ mod linux {
         let mut cmd = Command::new(exe);
         cmd.args(std::env::args_os().skip(1));
 
-        // `spawn` installs the sandbox in this process and launches the child.
-        // Any error here is before the child exists, so it's safe to fall through.
+        // Birdcage creates the namespaces and applies the sandbox in the child.
+        // This is the runtime capability check: a kernel version cannot tell us
+        // whether this process is allowed to create and set up the namespaces.
         let mut child = cage.spawn(cmd)?;
 
-        // A sandboxed child is now running; never fall back to running the app in
-        // this (now-confined) parent. Always exit with the child's status.
-        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        // Setup within the child can still fail after spawn succeeds. Propagate
+        // its nonzero exit status rather than running the app in this parent.
+        let code = child.wait()?.code().unwrap_or(1);
         Ok(code)
     }
 }
