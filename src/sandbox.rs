@@ -196,8 +196,8 @@ mod macos {
 mod linux {
     use anyhow::{bail, Context};
     use landlock::{
-        Access, AccessFs, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
-        RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+        Access, AccessFs, AccessNet, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
     };
     use std::path::{Path, PathBuf};
 
@@ -216,11 +216,22 @@ mod linux {
     }
 
     fn try_install(allow_dirs: &[PathBuf]) -> anyhow::Result<Option<tempfile::TempDir>> {
+        disable_dumpable().context("PR_SET_DUMPABLE failed")?;
         let (private_tmp, guard) =
             prepare_private_temp_dir().context("private temp dir setup failed")?;
         install_landlock(allow_dirs, &private_tmp).context("Landlock setup failed")?;
         install_seccomp().context("seccomp setup failed")?;
         Ok(guard)
+    }
+
+    /// Prevent core dumps (protecting OMEMO keys in memory) and block other
+    /// same-UID processes from attaching via ptrace or reading `/proc/<pid>/mem`.
+    fn disable_dumpable() -> anyhow::Result<()> {
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
     }
 
     /// Create an ephemeral, private (0700) temp dir so we never need to expose
@@ -255,61 +266,98 @@ mod linux {
 
     fn install_landlock(allow_dirs: &[PathBuf], private_tmp: &Path) -> anyhow::Result<()> {
         // Target ABI V6 (Linux 6.12+, adds AbstractUnixSocket and Signal scopes
-        // on top of V5's IoctlDev). Ruleset::default() uses best-effort
-        // compatibility, so kernels with ABI V1–V5 automatically downgrade to
-        // the subset of features they support instead of failing.
+        // on top of V5's IoctlDev and V4's BindTcp). Ruleset::default() uses
+        // best-effort compatibility, so kernels with ABI V1–V5 automatically
+        // downgrade to the subset of features they support instead of failing.
         let abi = ABI::V6;
         let mut ruleset = Ruleset::default()
             .handle_access(AccessFs::from_all(abi))?
+            // Block inbound TCP listening (no NetPort rules added); outbound
+            // TCP/UDP remains unrestricted.
+            .handle_access(AccessNet::BindTcp)?
             .scope(Scope::from_all(abi))?
             .create()?;
 
         let ro_exec = AccessFs::from_read(abi);
         let ro = AccessFs::from_read(abi) & !AccessFs::Execute;
-        let rw = AccessFs::from_all(abi) & !AccessFs::Execute;
+        // Data/temp dirs: regular file & directory operations only — no exec,
+        // device/socket/FIFO creation, or device ioctls.
+        let rw_data = AccessFs::from_all(abi)
+            & !(AccessFs::Execute
+                | AccessFs::MakeChar
+                | AccessFs::MakeBlock
+                | AccessFs::MakeFifo
+                | AccessFs::MakeSock
+                | AccessFs::IoctlDev);
+        // Terminal devices: read+write+truncate+ioctl for crossterm's raw mode.
+        let rw_tty = ro | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev;
 
-        // Our own binary (and its directory for loader/backtrace metadata).
+        // Our own binary (read-only for backtrace/symbolication; exec is blocked).
         if let Ok(exe) = std::env::current_exe() {
-            ruleset = add_optional_rule(ruleset, &exe, ro_exec, abi)?;
+            ruleset = add_optional_rule(ruleset, &exe, ro, abi)?;
             if let Some(dir) = exe.parent() {
-                ruleset = add_optional_rule(ruleset, dir, ro_exec, abi)?;
+                ruleset = add_optional_rule(ruleset, dir, ro, abi)?;
             }
         }
 
-        for path in [
-            "/usr/lib",
-            "/usr/lib64",
-            "/lib",
-            "/lib64",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ] {
+        // Shared libraries need Execute so dlopen (e.g. glibc NSS modules) can
+        // mmap them with PROT_EXEC. System bin/sbin dirs are intentionally
+        // omitted since chatterbox never spawns subprocesses.
+        for path in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
             ruleset = add_optional_rule(ruleset, Path::new(path), ro_exec, abi)?;
         }
 
         for path in [
             "/usr/share",
-            "/etc",
-            "/proc",
+            "/proc/self",
             "/sys",
             "/run/systemd/resolve",
+            "/run/NetworkManager/resolv.conf",
             "/dev/urandom",
+            // TLS / OpenSSL config and CA bundles across Linux distros
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates.conf",
+            "/etc/pki",
+            "/etc/crypto-policies",
+            "/etc/openssl",
+            "/etc/certs",
+            // DNS & name resolution (glibc NSS / musl)
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/etc/host.conf",
+            "/etc/services",
+            "/etc/protocols",
+            "/etc/hostname",
+            // Dynamic linker cache (dlopen of NSS / OpenSSL providers)
+            "/etc/ld.so.cache",
+            "/etc/ld.so.preload",
+            // Timezone, terminfo, and user lookup
+            "/etc/localtime",
+            "/etc/timezone",
+            "/etc/terminfo",
+            "/etc/passwd",
         ] {
             ruleset = add_optional_rule(ruleset, Path::new(path), ro, abi)?;
         }
 
-        // Terminal devices need read+write and ioctl (IoctlDev on ABI V5+) for
-        // crossterm's raw mode.
-        for path in ["/dev/tty", "/dev/null", "/dev/pts"] {
-            ruleset = add_optional_rule(ruleset, Path::new(path), rw, abi)?;
+        // Honor custom OpenSSL CA bundle overrides if set in the environment.
+        for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            if let Some(val) = std::env::var_os(var) {
+                ruleset = add_optional_rule(ruleset, Path::new(&val), ro, abi)?;
+            }
         }
 
-        ruleset = add_required_rule(ruleset, private_tmp, rw, abi)?;
+        for path in ["/dev/tty", "/dev/null", "/dev/pts"] {
+            ruleset = add_optional_rule(ruleset, Path::new(path), rw_tty, abi)?;
+        }
+
+        ruleset = add_required_rule(ruleset, private_tmp, rw_data, abi)?;
 
         for dir in allow_dirs {
-            ruleset = add_required_rule(ruleset, dir, rw, abi)?;
+            ruleset = add_required_rule(ruleset, dir, rw_data, abi)?;
         }
 
         let status = ruleset.restrict_self()?;
@@ -383,6 +431,8 @@ mod linux {
         // Landlock already set PR_SET_NO_NEW_PRIVS, so seccomp can be applied
         // unprivileged and will be inherited by all threads spawned later.
         const DENIED_SYSCALLS: &[libc::c_long] = &[
+            libc::SYS_execve,
+            libc::SYS_execveat,
             libc::SYS_ptrace,
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,

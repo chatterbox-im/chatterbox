@@ -312,7 +312,7 @@ These paths are accessible for reading but not writing:
 | `/System`, `/Library`, `/Applications` | macOS frameworks and shared resources |
 | `/private/etc`, `/private/var` | DNS config, shared caches, temp metadata |
 | `/dev` | Device nodes (metadata only; `/dev/tty` and `/dev/null` get read+write, see below) |
-| `/usr/lib`, `/lib`, `/lib64`, `/usr/share`, `/etc`, `/proc`, `/sys`, `/run/systemd/resolve` | Linux equivalents of the above |
+| `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/share`, `/proc/self`, `/sys`, `/run/systemd/resolve`, specific `/etc/*` files (TLS/CA bundles, DNS/NSS, `ld.so.cache`, timezone, `terminfo`, `passwd`) | Linux equivalents (shared libraries, TLS/DNS config, own procfs entry; rest of `/etc` is blocked) |
 | The app binary's own directory | Required by the dynamic linker and backtrace support |
 
 ### Read+write paths
@@ -335,4 +335,4 @@ Everything not listed above is denied. In practice this means:
 *   Other applications' config and data directories
 *   The filesystem root and any removable or network volumes
 
-Network access is permitted without restriction on both platforms (TCP/UDP) so that XMPP and DNS can work.
+Outbound network access is permitted on both platforms (TCP/UDP) so that XMPP and DNS can work. On Linux (Landlock ABI v4+), inbound TCP listening (`BindTcp`) is blocked.
