@@ -84,7 +84,7 @@ The application follows a modular, asynchronous, and event-driven architecture:
 *   **Service Discovery (XEP-0030):** Queries server and peer capabilities on connect.
 *   **OMEMO Encryption (XEP-0384):** End-to-end encryption for messages (implementation details in `omemo/`).
 *   **Local Message Persistence:** SQLite-backed per-account message storage for instant history access offline.
-*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`). On Linux, `birdcage` uses namespaces and seccomp to provide isolation.
+*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`). On Linux, Landlock (filesystem confinement) and seccomp-bpf (syscall denylist) are applied in-place without requiring unprivileged user namespaces.
 
 ## 5. Concurrency and State Management
 
@@ -300,7 +300,7 @@ The current `main.rs` path uses `XMPPClient`, `transport.rs`, and `event_loop.rs
 
 ## 11. Sandbox File-Access Policy
 
-The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. Both platforms use a re-exec model: the parent process sets a marker env-var and spawns itself under the sandbox, then exits with the child's status. On Linux, startup relies on Birdcage. If setup fails, the app does not start unconfined. Use `--no-sandbox` or set `CHATTERBOX_NO_SANDBOX=1` to opt out.
+The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. On macOS it uses a re-exec model: the parent process sets a marker env-var and spawns itself under `sandbox-exec`, then exits with the child's status. On Linux it applies Landlock and seccomp-bpf in-place while single-threaded so all Tokio worker threads inherit the restrictions, without requiring unprivileged user namespaces. If Linux setup fails, the app does not start unconfined. Use `--no-sandbox` or set `CHATTERBOX_NO_SANDBOX=1` to opt out.
 
 ### Read-only paths
 
@@ -324,7 +324,7 @@ These paths are accessible for both reading and writing:
 | `~/.config/chatterbox/` (macOS: `~/Library/Application Support/chatterbox/`) | Credentials (`credentials.json`), app settings (`settings.json`) |
 | `~/.local/share/chatterbox/` (macOS: `~/Library/Application Support/chatterbox/`) | OMEMO keys, session state, device identity, local message database |
 | `--omemo-dir <path>` (if supplied) | Custom OMEMO storage directory passed on the command line |
-| `$TMPDIR` / `/tmp` | Temporary files used by Tokio and Rust's standard library |
+| `$XDG_RUNTIME_DIR/chatterbox/tmp` (Linux; fallback: per-run `0700` dir in `/tmp`) / `$TMPDIR/chatterbox` (macOS) | Private ephemeral temp dir (`TMPDIR` / `SQLITE_TMPDIR`); shared `/tmp` is not exposed |
 | `/dev/tty`, `/dev/null` | Terminal raw-mode I/O (`crossterm` opens `/dev/tty` O_RDWR) |
 
 ### What is blocked

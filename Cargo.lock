@@ -400,19 +400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "birdcage"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "848df95320021558dd6bb4c26de3fe66724cdcbdbbf3fa720150b52b086ae568"
-dependencies = [
- "bitflags",
- "libc",
- "log",
- "rustix 0.38.44",
- "seccompiler",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -596,7 +583,6 @@ dependencies = [
  "async-trait",
  "base64 0.21.7",
  "bincode",
- "birdcage",
  "block-padding",
  "cbc",
  "chrono",
@@ -612,7 +598,9 @@ dependencies = [
  "hkdf",
  "hmac",
  "hostname",
+ "landlock",
  "lazy_static",
+ "libc",
  "log",
  "notify-rust",
  "once_cell",
@@ -623,6 +611,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "rustix 0.38.44",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.10.8",
@@ -1910,6 +1899,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1917,9 +1917,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.172"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d750af042f7ef4f724306de029d18836c26c1765a54a6a3f094cbd23a7267ffa"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libredox"
@@ -2868,9 +2868,9 @@ dependencies = [
 
 [[package]]
 name = "seccompiler"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f6575e3c2b3a0fe2ef3e53855b6a8dead7c29f783da5e123d378c8c6a89017e"
+checksum = "345a3e4dddf721a478089d4697b83c6c0a8f5bf16086f6c13397e4534eb6e2e5"
 dependencies = [
  "libc",
 ]
