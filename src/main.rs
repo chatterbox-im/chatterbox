@@ -98,6 +98,9 @@ fn main() -> Result<()> {
             env::var_os("CHATTERBOX_ST_DENIED")
                 .expect("CHATTERBOX_ST_DENIED must be set in selftest mode"),
         );
+        // Optional second denied path, e.g. a file in a sibling of the private
+        // tmp dir (regression test for the $TMPDIR read leak via /private/var).
+        let denied2 = env::var_os("CHATTERBOX_ST_DENIED2").map(PathBuf::from);
         let _sandbox_guard = sandbox::install_and_reexec(&[allow.clone()], false);
 
         let denied_blocked = std::fs::read(&denied).is_err();
@@ -107,6 +110,9 @@ fn main() -> Result<()> {
             && std::fs::remove_file(&probe).is_ok();
 
         println!("DENIED_READ_BLOCKED={denied_blocked}");
+        if let Some(path) = &denied2 {
+            println!("DENIED_READ_BLOCKED2={}", std::fs::read(path).is_err());
+        }
         println!("ALLOWED_RW_OK={allowed_ok}");
         std::process::exit(0);
     }

@@ -139,8 +139,12 @@ mod macos {
              (allow network*)\n",
         );
 
-        // Read-only system locations (frameworks, DNS config in /private/var/run,
-        // shared caches in /private/var/folders).
+        // Read-only system locations (frameworks, DNS/resolver config in
+        // /private/etc). Note: /private/var is deliberately NOT granted in
+        // full — that would re-expose every app's $TMPDIR (/private/var/
+        // folders/…), defeating the private scratch dir above. Only the
+        // timezone database is granted: /etc/localtime symlinks into it and
+        // chrono/tz read it for local-time detection.
         p.push_str("(allow file-read*\n");
         for sp in [
             "/usr",
@@ -151,7 +155,7 @@ mod macos {
             "/sbin",
             "/opt",
             "/private/etc",
-            "/private/var",
+            "/private/var/db/timezone",
             "/dev",
         ] {
             let _ = writeln!(p, "  (subpath {})", quote(sp));
