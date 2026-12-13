@@ -83,6 +83,19 @@ impl OmemoManager {
             }
         };
 
+        // The same message can arrive more than once (live delivery, carbon,
+        // MAM catch-up, server redelivery after a failed stream resume).  Only
+        // the first copy can advance the ratchet; later copies would fail as
+        // "counter too old", so recognise them before touching any session.
+        let fingerprint = Self::message_fingerprint(&bare_jid, device_id, &encrypted_key);
+        if self.storage.lock().await.has_decrypted_fingerprint(&fingerprint) {
+            info!(
+                "Ignoring duplicate delivery of an already-decrypted message from {}:{}",
+                sender, device_id
+            );
+            return Err(OmemoError::AlreadyDecrypted);
+        }
+
         // Check if this is a PreKey message by trying to parse the encrypted key as PreKeySignalMessage
         let incoming_prekey = crate::omemo::wire::PreKeySignalMessage::deserialize(&encrypted_key);
 
@@ -660,7 +673,32 @@ impl OmemoManager {
             sender, device_id
         );
 
+        if let Err(e) = self
+            .storage
+            .lock()
+            .await
+            .record_decrypted_fingerprint(&fingerprint)
+        {
+            warn!(
+                "Failed to record decrypted message fingerprint for {}:{}: {}",
+                sender, device_id, e
+            );
+        }
+
         Ok(content)
+    }
+
+    /// Identity of one received OMEMO message: SHA-256 over the sender and the
+    /// encrypted key addressed to our device.  Every copy of a message carries
+    /// identical key bytes, while distinct messages never do (each has its own
+    /// ratchet counter and MAC), so this does not depend on sender-chosen IDs.
+    fn message_fingerprint(sender: &BareJid, sender_device: DeviceId, our_key: &[u8]) -> String {
+        let mut data = Vec::with_capacity(sender.as_str().len() + 5 + our_key.len());
+        data.extend_from_slice(sender.as_str().as_bytes());
+        data.push(0);
+        data.extend_from_slice(&sender_device.get().to_be_bytes());
+        data.extend_from_slice(our_key);
+        hex::encode(crypto::sha256_hash(&data))
     }
 
     /// Decrypt a message key (public wrapper for external use)

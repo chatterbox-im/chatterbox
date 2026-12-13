@@ -5,9 +5,51 @@ mod tests {
     use crate::jid::BareJid;
     use crate::omemo::device_id::DeviceId;
     use crate::omemo::session::OmemoSessionState;
+    use crate::omemo::storage::OmemoStorage;
     use crate::omemo::test_support::make_pair;
+    use crate::omemo::{OmemoError, OmemoManager};
 
     fn bjid(s: &str) -> BareJid { BareJid::parse(s).unwrap() }
+
+    // ── Duplicate deliveries ───────────────────────────────────────────────────
+
+    /// A message first decrypted by MAM catch-up and then delivered live (or
+    /// redelivered after a restart) must be reported as a duplicate, not fail
+    /// as "counter too old", and must leave the session usable.
+    #[tokio::test]
+    async fn duplicate_delivery_is_recognised_across_paths_and_restarts() {
+        let alice_jid = "alice@example.com";
+        let bob_jid   = "bob@example.com";
+        let alice_did = DeviceId::from(1u32);
+
+        let (mut alice, _ad, mut bob, bob_dir, ps) =
+            make_pair(alice_jid, 1, bob_jid, 2).await;
+
+        let establish = alice.encrypt_message(bob_jid, "establish").await.unwrap();
+        bob.decrypt_message(alice_jid, alice_did, &establish).await.unwrap();
+
+        let msg = alice.encrypt_message(bob_jid, "hello").await.unwrap();
+        let archived = bob.decrypt_archived_message(alice_jid, alice_did, &msg).await.unwrap();
+        assert_eq!(archived, "hello");
+
+        let live = bob.decrypt_message(alice_jid, alice_did, &msg).await;
+        assert!(matches!(live, Err(OmemoError::AlreadyDecrypted)), "got {:?}", live);
+
+        let next = alice.encrypt_message(bob_jid, "next").await.unwrap();
+        assert_eq!(bob.decrypt_message(alice_jid, alice_did, &next).await.unwrap(), "next");
+
+        drop(bob);
+        let storage = OmemoStorage::new(Some(bob_dir.path().to_path_buf())).unwrap();
+        let mut bob = OmemoManager::new(storage, bob_jid.to_string(), Some(2), ps.clone())
+            .await
+            .unwrap();
+
+        let redelivered = bob.decrypt_message(alice_jid, alice_did, &msg).await;
+        assert!(
+            matches!(redelivered, Err(OmemoError::AlreadyDecrypted)),
+            "after restart got {:?}", redelivered
+        );
+    }
 
     // ── Anti-DoS: replayed / stale PreKey must not destroy a live session ──────
 

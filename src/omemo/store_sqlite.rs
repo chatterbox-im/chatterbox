@@ -241,6 +241,14 @@ impl SqliteStore {
                 failed_at INTEGER NOT NULL
             );
 
+            -- SHA-256 fingerprints of OMEMO messages this device has already
+            -- decrypted, so duplicate deliveries (carbons, MAM, server
+            -- redelivery) are recognised even after a restart.
+            CREATE TABLE IF NOT EXISTS decrypted_message_fingerprints (
+                fingerprint  TEXT PRIMARY KEY,
+                decrypted_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_device_meta_rebuild
                 ON device_meta (rebuild_needed) WHERE rebuild_needed = 1;
             CREATE INDEX IF NOT EXISTS idx_device_meta_prekey
@@ -248,6 +256,8 @@ impl SqliteStore {
                 WHERE prekey_pending_since IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_failed_at
                 ON failed_message_ids (failed_at);
+            CREATE INDEX IF NOT EXISTS idx_decrypted_at
+                ON decrypted_message_fingerprints (decrypted_at);
             ",
         )?;
 
@@ -833,6 +843,41 @@ impl SqliteStore {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    // ------------------------------------- decrypted message fingerprints ---
+
+    pub fn record_decrypted_fingerprint(&self, fingerprint: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO decrypted_message_fingerprints (fingerprint, decrypted_at)
+             VALUES (?1, ?2) ON CONFLICT(fingerprint) DO NOTHING",
+            params![fingerprint, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_decrypted_fingerprint(&self, fingerprint: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM decrypted_message_fingerprints WHERE fingerprint = ?1",
+                params![fingerprint],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Delete fingerprints recorded more than `ttl_secs` ago.
+    pub fn prune_decrypted_fingerprints(&self, ttl_secs: u64) -> Result<()> {
+        let cutoff = now_secs().saturating_sub(ttl_secs as i64);
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM decrypted_message_fingerprints WHERE decrypted_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(())
+    }
 }
 
 fn now_secs() -> i64 {
@@ -978,6 +1023,25 @@ mod tests {
         let id = "msg/1234@example.com#frag";
         s.persist_failed_message_id(id).unwrap();
         assert_eq!(s.recent_failed_message_ids(3600).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn decrypted_fingerprints_are_found_until_pruned() {
+        let s = SqliteStore::open_in_memory().unwrap();
+        s.record_decrypted_fingerprint("recent").unwrap();
+        s.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO decrypted_message_fingerprints (fingerprint, decrypted_at)
+                 VALUES ('old', ?1)",
+                params![now_secs() - 3600],
+            )
+            .unwrap();
+
+        s.prune_decrypted_fingerprints(60).unwrap();
+
+        assert!(s.has_decrypted_fingerprint("recent").unwrap());
+        assert!(!s.has_decrypted_fingerprint("old").unwrap());
     }
 
     #[test]

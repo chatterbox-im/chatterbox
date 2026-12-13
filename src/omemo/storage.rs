@@ -632,6 +632,27 @@ impl OmemoStorage {
                 vec![]
             })
     }
+
+    // --- Decrypted-message fingerprints (duplicate-delivery detection) ------
+
+    pub fn record_decrypted_fingerprint(&self, fingerprint: &str) -> Result<()> {
+        self.store.record_decrypted_fingerprint(fingerprint)
+    }
+
+    pub fn has_decrypted_fingerprint(&self, fingerprint: &str) -> bool {
+        self.store
+            .has_decrypted_fingerprint(fingerprint)
+            .unwrap_or_else(|e| {
+                warn!("Failed to look up decrypted message fingerprint: {}", e);
+                false
+            })
+    }
+
+    pub fn prune_decrypted_fingerprints(&self, ttl_secs: u64) {
+        if let Err(e) = self.store.prune_decrypted_fingerprints(ttl_secs) {
+            warn!("Failed to prune decrypted message fingerprints: {}", e);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -238,6 +238,7 @@ CREATE INDEX idx_messages_contact_ts ON messages (contact_jid, timestamp);
 2. A background MAM catch-up query is issued with `start` set to `newest_local_timestamp + 1`.
 3. Messages arriving from MAM are persisted via `INSERT OR IGNORE`, so duplicates are harmless.
 4. If no local history exists, a full MAM fetch is performed (same as before).
+5. The same OMEMO message can also reach the decryptor more than once (live delivery, carbon, MAM, server redelivery). Only the first copy can advance the Double Ratchet, so `decrypt_message_with_policy` records a SHA-256 fingerprint of each decrypted message (sender + the encrypted key for our device) in the OMEMO store for 30 days, and reports later copies as `OmemoError::AlreadyDecrypted` instead of a "counter too old" failure.
 
 ### 8.4 Design Decisions
 
