@@ -245,11 +245,9 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError> {
     // Update with the data
     mac.update(data);
 
-    // Finalize and get the result
+    // Finalize and get the result.  Not logged: HMAC output derives chain and
+    // message keys.
     let result = mac.finalize().into_bytes().to_vec();
-
-    //debug!("HMAC-SHA256 computation successful in {:?}", duration);
-    trace!("HMAC result: {}", hex::encode(&result));
 
     Ok(result)
 }
@@ -414,7 +412,7 @@ pub fn hkdf_derive(
     output_len: usize,
 ) -> Result<Vec<u8>, CryptoError> {
     //debug!("Deriving key with HKDF: output_len={}", output_len);
-    trace!("Salt: {}", hex::encode(salt.0));
+    // The salt is not logged: in the root-key ratchet it is the root key.
     trace!("Info: {}", hex::encode(info));
 
     let hk = Hkdf::<Sha256>::new(Some(salt.0), ikm.0);

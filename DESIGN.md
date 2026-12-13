@@ -205,6 +205,9 @@ OMEMO (XEP-0384) is an end-to-end encryption protocol for XMPP based on the Sign
     *   While message content is encrypted, metadata (sender, recipient, timestamp) remains visible to the server.
     *   Users should be aware of these limitations.
 
+*   **Forwarded-Message Sender Validation:**
+    *   Carbons and archive (MAM) results wrap another message whose `from` is only trustworthy if the wrapper comes from our own account. `event_loop.rs` accepts them only when the wrapper's `from` is absent or our own bare JID (`is_from_own_account`); otherwise a third party could make a message appear to come from any contact. Archive results claimed by a pending query are matched by its random `queryid`.
+
 The OMEMO implementation in Chatterbox prioritizes security while maintaining usability. It achieves this by handling the complex cryptographic operations transparently, allowing users to communicate securely without needing to understand the underlying encryption details.
 
 ## 8. Local Message Persistence

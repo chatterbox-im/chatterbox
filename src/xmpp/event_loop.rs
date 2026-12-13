@@ -16,7 +16,22 @@ use xmpp_parsers::minidom::Element;
 use super::transport::{self, StanzaTx};
 use super::{chat_states, delivery_receipts, discovery, presence};
 use super::{custom_ns, LateStateRx, XMPPClient};
+use crate::jid::BareJid;
 use crate::models::{Message, PendingMessage};
+
+/// Whether a stanza comes from our own account: no `from` (RFC 6120 §8.1.2.1
+/// treats that as the user's own server/account) or our bare JID with any
+/// resource.  Carbons and archive results are only legitimate from there; from
+/// anyone else, the `from` of the message they wrap is attacker-chosen.
+fn is_from_own_account(stanza: &Element, our_bare_jid: Option<&str>) -> bool {
+    match stanza.attr("from") {
+        None | Some("") => true,
+        Some(from) => matches!(
+            (our_bare_jid.map(BareJid::parse), BareJid::parse(from)),
+            (Some(Ok(ours)), Ok(theirs)) if ours == theirs
+        ),
+    }
+}
 
 impl XMPPClient {
     /// Primary event processing loop.
@@ -79,6 +94,16 @@ impl XMPPClient {
                                     );
                                     continue;
                                 }
+                            }
+                            // Not claimed by one of our pending queries, so it is
+                            // processed like a live message below — only safe if it
+                            // really comes from our own archive.
+                            if !is_from_own_account(&stanza, our_bare_jid.as_deref()) {
+                                warn!(
+                                    "Ignoring archive result not from our own account (from='{}')",
+                                    stanza.attr("from").unwrap_or("")
+                                );
+                                continue;
                             }
                         }
 
@@ -243,15 +268,8 @@ impl XMPPClient {
                                 error!("Error processing chat state: {}", e);
                             }
 
-                            let carbon_from = stanza.attr("from").unwrap_or("");
-                            let carbon_from_is_valid = if carbon_from.is_empty() {
-                                true
-                            } else if let Some(ref our_jid) = our_bare_jid {
-                                let their_bare = carbon_from.split('/').next().unwrap_or("");
-                                our_jid == their_bare
-                            } else {
-                                false
-                            };
+                            let carbon_from_is_valid =
+                                is_from_own_account(&stanza, our_bare_jid.as_deref());
 
                             if carbon_from_is_valid
                                 && (stanza.has_child("received", custom_ns::CARBONS)
@@ -572,6 +590,10 @@ mod tests {
     }
 
     fn spawn_loop_with_carbons(carbons_enabled: bool) -> LoopHarness {
+        spawn_loop_with(carbons_enabled, LateState::default())
+    }
+
+    fn spawn_loop_with(carbons_enabled: bool, late_state: LateState) -> LoopHarness {
         let (stanza_tx, stanza_rx) = mpsc::unbounded_channel::<xmpp_parsers::minidom::Element>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<XMPPEvent>();
         let (msg_tx, msg_rx) = mpsc::channel::<crate::models::AppEvent>(16);
@@ -580,7 +602,7 @@ mod tests {
             PendingMessage,
         >::new()));
         let iq_registry = Arc::new(TokioMutex::new(IqResponseRegistry::new()));
-        let (_late_tx, late_rx) = watch::channel(LateState::default());
+        let (_late_tx, late_rx) = watch::channel(late_state);
         let (online_tx, online_rx) = oneshot::channel::<Result<(), String>>();
 
         tokio::spawn(XMPPClient::handle_incoming_messages(
@@ -778,5 +800,75 @@ mod tests {
             None,
             "available presence must have no type attr"
         );
+    }
+
+    // ── Archive (MAM) results ─────────────────────────────────────────────
+
+    fn mam_result(wrapper_from: &str, inner: Element) -> XMPPEvent {
+        let forwarded = Element::builder("forwarded", custom_ns::FORWARD).append(inner).build();
+        let result = Element::builder("result", custom_ns::MAM)
+            .attr("queryid".try_into().unwrap(), "not-a-pending-query")
+            .attr("id".try_into().unwrap(), "archive-1")
+            .append(forwarded)
+            .build();
+        let wrapper = Element::builder("message", "jabber:client")
+            .attr("from".try_into().unwrap(), wrapper_from)
+            .attr("to".try_into().unwrap(), "als@example.org/r1")
+            .append(result)
+            .build();
+        let message = xmpp_parsers::message::Message::try_from(wrapper).unwrap();
+        XMPPEvent::Stanza(Stanza::Message(message))
+    }
+
+    async fn next_incoming(msgs: &mut mpsc::Receiver<crate::models::AppEvent>) -> Option<Message> {
+        loop {
+            match timeout(Duration::from_millis(500), msgs.recv()).await {
+                Ok(Some(crate::models::AppEvent::Chat(m)))
+                    if matches!(m.direction, crate::models::Direction::Incoming { .. }) =>
+                {
+                    return Some(m)
+                }
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    // Security regression: an archive result that was not requested by us
+    // must come from our own account.  Otherwise any third party could wrap a
+    // message claiming to be from one of our contacts and have it displayed
+    // as theirs.
+    #[tokio::test]
+    async fn unrouted_mam_result_is_only_trusted_from_own_account() {
+        let (mut hatt, _hd, als, _ad, _ps) = crate::omemo::test_support::make_pair(
+            "hatt@example.org", 1, "als@example.org", 2,
+        )
+        .await;
+        let encrypted = hatt.encrypt_message("als@example.org", "hello").await.unwrap();
+        let encrypted: Element = hatt.message_to_xml(&encrypted).parse().unwrap();
+        let inner = Element::builder("message", "jabber:client")
+            .attr("from".try_into().unwrap(), "hatt@example.org/phone")
+            .attr("to".try_into().unwrap(), "als@example.org")
+            .attr("id".try_into().unwrap(), "m1")
+            .attr("type".try_into().unwrap(), "chat")
+            .append(encrypted)
+            .build();
+
+        let late_state = LateState {
+            omemo_manager: Some(Arc::new(TokioMutex::new(als))),
+            jid: "als@example.org/r1".to_string(),
+            typing_tx: None,
+        };
+        let (event_tx, _stanzas, mut msgs, online_rx) = spawn_loop_with(true, late_state);
+        event_tx.send(online("als@example.org/r1")).unwrap();
+        timeout(Duration::from_secs(1), online_rx).await.unwrap().unwrap().unwrap();
+
+        event_tx.send(mam_result("mallory@evil.example/x", inner.clone())).unwrap();
+        let forged = next_incoming(&mut msgs).await;
+        assert!(forged.is_none(), "forged archive result was displayed: {:?}", forged);
+
+        event_tx.send(mam_result("als@example.org", inner)).unwrap();
+        let genuine = next_incoming(&mut msgs).await.expect("own archive result must be processed");
+        assert_eq!(genuine.content, "hello");
     }
 }

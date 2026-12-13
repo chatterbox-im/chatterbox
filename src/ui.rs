@@ -752,6 +752,13 @@ impl ChatUI {
                 }
 
                 if !self.input.value().is_empty() {
+                    // Message factories require a real JID; the active contact can
+                    // be empty (nothing selected yet) or an "[Error: ...]" entry.
+                    if chatterbox::jid::BareJid::parse(&self.contact).is_err() {
+                        self.show_toast("Select a contact before sending a message.");
+                        return Ok(None);
+                    }
+
                     let raw_input = self.input.value().to_string();
                     let (send_plaintext, response_content) =
                         if let Some(plain_body) = raw_input.strip_prefix("/plain ") {
@@ -2564,6 +2571,24 @@ mod tests {
             "second message",
         ));
         ui
+    }
+
+    #[test]
+    fn enter_without_a_valid_contact_does_not_send() {
+        for contact in ["", "[Error: Contact setup timed out]"] {
+            let mut ui = ChatUI::new();
+            ui.contact = contact.to_string();
+            ui.input = Input::default().with_value("hi".to_string());
+
+            let command = ui
+                .handle_terminal_event(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+
+            assert!(command.is_none(), "contact {:?} produced {:?}", contact, command);
+            assert_eq!(ui.input.value(), "hi", "typed text must be kept");
+            assert!(ui.messages.is_empty());
+            assert_eq!(ui.toasts.len(), 1);
+        }
     }
 
     #[test]

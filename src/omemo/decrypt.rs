@@ -490,11 +490,9 @@ impl OmemoManager {
             }
         }
 
-        debug!(
-            "Decrypted key data ({} bytes): {}",
-            decrypted_key_data.len(),
-            hex::encode(&decrypted_key_data)
-        );
+        // Never log key material here: the key, tag, IV and ciphertext together
+        // are enough to read the message from the log file alone.
+        debug!("Decrypted key data: {} bytes", decrypted_key_data.len());
 
         // Validate key data format
         if decrypted_key_data.len() != 32 {
@@ -528,11 +526,6 @@ impl OmemoManager {
         let aes_key = &decrypted_key_data[0..16];
         let auth_tag = &decrypted_key_data[16..32];
         let iv = &message.iv;
-
-        debug!("AES-GCM key (hex): {}", hex::encode(aes_key));
-        debug!("Auth tag (hex): {}", hex::encode(auth_tag));
-        debug!("IV (hex): {}", hex::encode(iv));
-        debug!("Ciphertext (hex): {}", hex::encode(&message.ciphertext));
 
         // Combine ciphertext + auth_tag for AES-GCM decryption
         let mut gcm_ciphertext = message.ciphertext.clone();
