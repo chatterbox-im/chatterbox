@@ -50,6 +50,9 @@ Run the following command to build the project:
    cargo build && cargo run
    ```
 
+Debug builds log to `~/Library/Application Support/chatterbox/chatterbox.log` on macOS, 
+and `~/.local/share/chatterbox/chatterbox.log`) on Linux.
+
 ## Architecture and Implementation
 
 See DESIGN.md for the design.
