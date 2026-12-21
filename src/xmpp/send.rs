@@ -27,7 +27,7 @@ impl XMPPClient {
 
         if is_self_message {
             info!("Self-message detected, sending plaintext to: {}", recipient);
-            return self.send_message_with_receipt(recipient, content).await;
+            return self.send_plaintext_message_with_id(recipient, content, msg_id).await;
         }
 
         let omemo_enabled = self.is_omemo_enabled().await;
@@ -38,7 +38,7 @@ impl XMPPClient {
         } else {
             info!("OMEMO is disabled, sending plaintext message to: {}", recipient);
             warn!("⚠️ WARNING: Message is being sent in plaintext without encryption!");
-            self.send_message_with_receipt(recipient, content).await
+            self.send_plaintext_message_with_id(recipient, content, msg_id).await
         }
     }
 
@@ -223,23 +223,6 @@ impl XMPPClient {
         if let Err(e) = self.msg_tx.send(crate::models::AppEvent::Chat(message)).await {
             error!("Failed to send message to UI: {}", e);
         }
-
-        Ok(())
-    }
-
-    /// Store a message ID for tracking status updates
-    pub async fn store_message_id(&self, recipient: &str, message_id: &str) -> Result<()> {
-        let mut pending_receipts = self.pending_receipts.lock().await;
-
-        let pending_message = PendingMessage {
-            id: message_id.to_string(),
-            to: recipient.to_string(),
-            content: String::new(),
-            timestamp: chrono::Utc::now().timestamp_millis().into(),
-            status: DeliveryStatus::Sent,
-        };
-
-        pending_receipts.insert(message_id.to_string(), pending_message);
 
         Ok(())
     }

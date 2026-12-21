@@ -263,7 +263,7 @@ With ~35 `Message` construction sites across 10+ files, manual struct literal co
 
 ### 9.2 Factory Functions
 
-`Message` provides six factory constructors in `models.rs` that enforce correct field invariants by construction:
+`Message` provides five factory constructors in `models.rs` that enforce correct field invariants by construction:
 
 | Factory | `sender_id` | `encrypted` | `delivery_status` | Use case |
 |---------|-------------|-------------|-------------------|----------|
@@ -272,13 +272,15 @@ With ~35 `Message` construction sites across 10+ files, manual struct literal co
 | `incoming_encrypted()` | sender JID | `true` | `Delivered` | Receiving an OMEMO message |
 | `incoming_plaintext()` | sender JID | `false` | `Delivered` | Receiving a plaintext message |
 | `system()` | `"system"` | `false` | `Delivered` | Notifications, key verification prompts |
-| `delivery_update()` | `"me"` | caller-specified | caller-specified | Status updates (Sending→Delivered) |
+
+Status changes to an already-sent message (send confirmation, XEP-0184 receipts, own-device carbon/MAM echoes) are not `Message`s: they travel as `AppEvent::StatusUpdate { id, status }`, which only updates an existing message by ID (in the UI and via `MessageStore::update_delivery_status`) and never creates one. A receipt arriving long after sending therefore cannot show up as a new message.
 
 ### 9.3 Design Rules
 
 *   **Production code** must use factory functions for all `Message` creation.
 *   **Test code** may use struct literals to test specific field combinations.
-*   **`delivery_status` overrides** are allowed via mutation after construction (e.g., carbon echoes set `Delivered` instead of the factory's default `Sent`).
+*   **`delivery_status` overrides** are allowed via mutation after construction (e.g., the TUI's local echo starts as `Sending`).
+*   **One ID per outgoing message:** the TUI generates the ID when Enter is pressed, uses it for the local echo, and passes it to `send_message_with_id` / `send_plaintext_message_with_id` as the wire and origin-id. The send path's confirmed copy (same ID) updates the echo, including its `encrypted` flag, and is what gets persisted.
 *   Fields remain `pub` — the factories are a convention enforced by code review, not the type system. A future improvement could make fields private and add accessor methods.
 
 ### 9.4 Coverage

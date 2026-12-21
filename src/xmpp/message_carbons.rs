@@ -335,10 +335,11 @@ impl super::XMPPClient {
             // Update the delivery status on the already-displayed local echo using the
             // canonical id (origin-id preferred). Don't emit a new bubble.
             if let Some(id) = super::canonical_msg_id(message) {
-                let recipient_jid = to.split('/').next().unwrap_or(to).to_string();
-                let mut upd = Message::outgoing_encrypted(id, recipient_jid, "");
-                upd.delivery_status = DeliveryStatus::Delivered;
-                let _ = self.msg_tx.send(crate::models::AppEvent::Chat(upd)).await;
+                let upd = crate::models::AppEvent::StatusUpdate {
+                    id,
+                    status: DeliveryStatus::Delivered,
+                };
+                let _ = self.msg_tx.send(upd).await;
             }
             return Ok(());
         }

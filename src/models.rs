@@ -244,27 +244,6 @@ impl Message {
         }
     }
 
-    /// Delivery status update message (echoed back to UI to update status display).
-    pub fn delivery_update(
-        id: impl Into<String>,
-        recipient: impl Into<String>,
-        content: impl Into<String>,
-        status: DeliveryStatus,
-        encrypted: bool,
-    ) -> Self {
-        let recipient = recipient.into();
-        let direction = Direction::Outgoing { to: BareJid::parse(&recipient).expect("expected valid JID") };
-        Self {
-            id: id.into(),
-            sender_id: "me".to_string(),
-            recipient_id: recipient,
-            content: content.into(),
-            timestamp: Utc::now().timestamp_millis().into(),
-            delivery_status: status,
-            encrypted,
-            direction,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +273,12 @@ pub enum DeliveryStatus {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Chat(Message),
+    /// Delivery status change for an already-sent message, matched by ID only.
+    /// Never creates a message, so a late receipt cannot appear as a new bubble.
+    StatusUpdate {
+        id: String,
+        status: DeliveryStatus,
+    },
     Toast(String),
     HistoryPage {
         contact: String,

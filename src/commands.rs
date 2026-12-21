@@ -15,9 +15,10 @@ pub enum UiCommand {
     /// Exit the event loop after quit confirmation or Ctrl+C.
     Quit,
     /// User pressed Enter with text in the input box (OMEMO-encrypted path).
-    SendMessage { to: String, body: String },
+    /// `id` is the local echo's ID and is used as the wire/origin ID.
+    SendMessage { id: String, to: String, body: String },
     /// User typed `/plain <body>` — send without encryption.
-    SendPlainMessage { to: String, body: String },
+    SendPlainMessage { id: String, to: String, body: String },
     /// User accepted a key-verification prompt.
     KeyAccepted { contact: String },
     /// User rejected a key-verification prompt.

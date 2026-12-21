@@ -13,7 +13,7 @@ use crate::{
     ui::ChatUI,
 };
 use chatterbox::{
-    models::{AppEvent, Message, PresenceEvent},
+    models::{AppEvent, DeliveryStatus, Message, PresenceEvent},
     omemo::device_id::DeviceId,
     storage::MessageStore,
     xmpp::message_archive::MAMQueryOptions,
@@ -840,6 +840,16 @@ fn process_incoming_message(chat_ui: &mut ChatUI, event: AppEvent, store: Option
         AppEvent::KeyVerifyRequest { sender, fingerprint, device_id } => {
             handle_new_omemo_key(chat_ui, &sender, &fingerprint, device_id.as_ref().map(|id| id.to_string()).as_deref());
         }
+        AppEvent::StatusUpdate { id, status } => {
+            if !chat_ui.update_delivery_status(&id, status) {
+                debug!("Status update for message {} not currently displayed", id);
+            }
+            if let Some(s) = store {
+                if let Err(e) = s.update_delivery_status(&id, status) {
+                    error!("Failed to persist delivery status for {}: {}", id, e);
+                }
+            }
+        }
         AppEvent::Chat(message) => {
             chat_ui.add_message(message.clone());
             if message.sender_id != "system" {
@@ -989,23 +999,17 @@ async fn handle_user_command(
     match cmd {
         UiCommand::Quit => {}
 
-        UiCommand::SendPlainMessage { to, body } => {
+        UiCommand::SendPlainMessage { id, to, body } => {
             warn!("⚠️ SENDING UNENCRYPTED MESSAGE to {} ({} bytes)", to, body.len());
-            match xmpp_client.send_message_with_receipt(&to, &body).await {
-                Ok(_) => {
-                    chat_ui.add_message(Message::outgoing_plaintext(
-                        uuid::Uuid::new_v4().to_string(),
-                        to,
-                        body,
-                    ));
-                }
-                Err(e) => error!("Failed to send plaintext message: {}", e),
+            if let Err(e) = xmpp_client.send_plaintext_message_with_id(&to, &body, &id).await {
+                error!("Failed to send plaintext message: {}", e);
+                chat_ui.update_delivery_status(&id, DeliveryStatus::Failed);
             }
         }
 
-        UiCommand::SendMessage { to, body } => {
+        UiCommand::SendMessage { id, to, body } => {
             handle_send_message(
-                chat_ui, terminal, xmpp_client, &to, &body, last_state_sent, store,
+                chat_ui, terminal, xmpp_client, &id, &to, &body, last_state_sent,
             ).await?;
         }
 
@@ -1576,14 +1580,17 @@ async fn handle_refetch_omemo(chat_ui: &mut ChatUI, xmpp_client: &mut XMPPClient
     }
 }
 
+/// Sends a message whose local echo (with ID `msg_id`) is already on screen.
+/// The send path emits the confirmed copy under the same ID, which updates the
+/// echo and is what gets persisted; receipts then update it by ID.
 async fn handle_send_message(
     chat_ui: &mut ChatUI,
     terminal: &mut crate::ui::Terminal<crate::ui::CrosstermBackend<io::Stdout>>,
     xmpp_client: &mut XMPPClient,
+    msg_id: &str,
     recipient: &str,
     content: &str,
     last_state_sent: &mut Option<TypingStatus>,
-    store: Option<&MessageStore>,
 ) -> Result<()> {
     chat_ui.add_message(create_system_message(recipient, "Sending message..."));
     *last_state_sent = None;
@@ -1596,35 +1603,22 @@ async fn handle_send_message(
     let prepared_content = prepare_message_for_sending(chat_ui, recipient, content);
 
     let send_result = if chat_ui.is_omemo_enabled() {
-        xmpp_client.send_message(recipient, &prepared_content).await
+        xmpp_client
+            .send_message_with_id(recipient, &prepared_content, msg_id)
+            .await
     } else {
         xmpp_client
-            .send_message_with_receipt(recipient, &prepared_content)
+            .send_plaintext_message_with_id(recipient, &prepared_content, msg_id)
             .await
     };
 
     match send_result {
         Ok(_) => {
             chat_ui.remove_last_message();
-            let message_id = uuid::Uuid::new_v4().to_string();
-            let message = if chat_ui.is_omemo_enabled() {
-                Message::outgoing_encrypted(message_id.clone(), recipient.to_string(), content.to_string())
-            } else {
-                Message::outgoing_plaintext(message_id.clone(), recipient.to_string(), content.to_string())
-            };
-            chat_ui.add_message(message.clone());
-            // Persist outgoing message locally
-            if let Some(s) = store {
-                if let Err(e) = s.store_message(&message) {
-                    error!("Failed to persist outgoing message: {}", e);
-                }
-            }
-            if let Err(e) = xmpp_client.store_message_id(recipient, &message_id).await {
-                error!("Failed to store message ID for tracking: {}", e);
-            }
         }
         Err(e) => {
             chat_ui.remove_last_message();
+            chat_ui.update_delivery_status(msg_id, DeliveryStatus::Failed);
             chat_ui.add_message(create_system_message(
                 recipient,
                 &format!("Error sending message: {}", e),

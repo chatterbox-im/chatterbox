@@ -318,6 +318,13 @@ impl ChatUI {
         if let Some(idx) = self.messages.iter().position(|m| m.id == message.id) {
             // Update the existing message's status
             let existing = &mut self.messages[idx];
+            // A pending local echo is confirmed by the copy from the send path,
+            // which knows whether the message actually went out encrypted.
+            if existing.delivery_status == DeliveryStatus::Sending
+                && matches!(existing.direction, chatterbox::models::Direction::Outgoing { .. })
+            {
+                existing.encrypted = message.encrypted;
+            }
             existing.delivery_status = message.delivery_status;
             // Only update timestamp if the new timestamp is more recent
             if message.timestamp > existing.timestamp {
@@ -351,6 +358,19 @@ impl ChatUI {
                     .partition_point(|m| m.timestamp <= message.timestamp);
                 self.messages.insert(insert_pos, message);
             }
+        }
+    }
+
+    /// Apply a delivery status change to an existing message, leaving its
+    /// timestamp and encryption flag untouched. Returns `false` (and adds
+    /// nothing) when no message has that ID.
+    pub fn update_delivery_status(&mut self, id: &str, status: DeliveryStatus) -> bool {
+        match self.messages.iter_mut().find(|m| m.id == id) {
+            Some(message) => {
+                message.delivery_status = status;
+                true
+            }
+            None => false,
         }
     }
 
@@ -797,20 +817,23 @@ impl ChatUI {
                     // Clear input field immediately
                     self.input = Input::default();
 
-                    // When creating a new message:
-                    let message = if self.omemo_enabled && !send_plaintext {
+                    // Local echo. Its ID is reused as the wire ID so the send
+                    // confirmation and delivery receipt update this same entry.
+                    let msg_id = Uuid::new_v4().to_string();
+                    let mut message = if self.omemo_enabled && !send_plaintext {
                         Message::outgoing_encrypted(
-                            Uuid::new_v4().to_string(),
+                            msg_id.clone(),
                             recipient_jid.clone(),
                             message_content.clone(),
                         )
                     } else {
                         Message::outgoing_plaintext(
-                            Uuid::new_v4().to_string(),
+                            msg_id.clone(),
                             recipient_jid.clone(),
                             message_content.clone(),
                         )
                     };
+                    message.delivery_status = DeliveryStatus::Sending;
 
                     // Add the message to UI immediately
                     self.add_message(message);
@@ -818,12 +841,14 @@ impl ChatUI {
                     // /plain prefix bypasses OMEMO
                     if send_plaintext {
                         return Ok(Some(crate::commands::UiCommand::SendPlainMessage {
+                            id: msg_id,
                             to: recipient_jid,
                             body: message_content,
                         }));
                     }
 
                     return Ok(Some(crate::commands::UiCommand::SendMessage {
+                        id: msg_id,
                         to: recipient_jid,
                         body: message_content,
                     }));
@@ -3104,7 +3129,7 @@ mod tests {
             .unwrap();
 
         match command {
-            Some(crate::commands::UiCommand::SendMessage { to, body }) => {
+            Some(crate::commands::UiCommand::SendMessage { to, body, .. }) => {
                 assert_eq!(to, "friend@example.com");
                 assert_eq!(body, "> second message\n\nmy response");
             }
@@ -3112,6 +3137,90 @@ mod tests {
         }
         assert!(ui.replying_to.is_none());
         assert!(ui.input.value().is_empty());
+    }
+
+    fn send_via_enter(ui: &mut ChatUI, text: &str) -> String {
+        ui.input = Input::new(text.to_string());
+        match ui
+            .handle_terminal_event(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+        {
+            Some(crate::commands::UiCommand::SendMessage { id, .. })
+            | Some(crate::commands::UiCommand::SendPlainMessage { id, .. }) => id,
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn local_echo_uses_the_id_sent_on_the_wire() {
+        let mut ui = chat_ui_with_messages();
+        let id = send_via_enter(&mut ui, "hello");
+
+        let echo = ui.messages.iter().find(|m| m.id == id).expect("local echo");
+        assert_eq!(echo.content, "hello");
+        assert_eq!(echo.delivery_status, DeliveryStatus::Sending);
+
+        let id = send_via_enter(&mut ui, "/plain hi");
+        let echo = ui.messages.iter().find(|m| m.id == id).expect("plain echo");
+        assert!(!echo.encrypted);
+    }
+
+    #[test]
+    fn send_confirmation_updates_echo_instead_of_duplicating_it() {
+        let mut ui = chat_ui_with_messages();
+        let id = send_via_enter(&mut ui, "hello");
+        let before = ui.messages.len();
+
+        ui.add_message(Message::outgoing_encrypted(id.clone(), "friend@example.com", "hello"));
+
+        assert_eq!(ui.messages.len(), before);
+        let echo = ui.messages.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(echo.delivery_status, DeliveryStatus::Sent);
+        assert!(echo.encrypted);
+    }
+
+    #[test]
+    fn send_confirmation_corrects_encryption_flag_of_echo() {
+        // The UI expected OMEMO, but the send path fell back to plaintext
+        // (e.g. a note-to-self); the lock icon must not be shown.
+        let mut ui = chat_ui_with_messages();
+        let id = send_via_enter(&mut ui, "hello");
+        assert!(ui.messages.iter().find(|m| m.id == id).unwrap().encrypted);
+
+        let mut confirmed = Message::outgoing_plaintext(id.clone(), "friend@example.com", "hello");
+        confirmed.delivery_status = DeliveryStatus::Sending;
+        ui.add_message(confirmed);
+
+        assert!(!ui.messages.iter().find(|m| m.id == id).unwrap().encrypted);
+    }
+
+    #[test]
+    fn late_delivery_receipt_updates_status_only() {
+        let mut ui = chat_ui_with_messages();
+        let id = send_via_enter(&mut ui, "hello");
+        ui.add_message(Message::outgoing_encrypted(id.clone(), "friend@example.com", "hello"));
+        // Receipt arrives long after the 60 s content-match window.
+        let echo = ui.messages.iter_mut().find(|m| m.id == id).unwrap();
+        echo.timestamp.0 -= 6 * 60_000;
+        let timestamp = echo.timestamp.0;
+        let before = ui.messages.len();
+
+        assert!(ui.update_delivery_status(&id, DeliveryStatus::Delivered));
+
+        assert_eq!(ui.messages.len(), before);
+        let echo = ui.messages.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(echo.delivery_status, DeliveryStatus::Delivered);
+        assert_eq!(echo.timestamp.0, timestamp);
+        assert!(echo.encrypted);
+    }
+
+    #[test]
+    fn status_update_for_unknown_message_adds_nothing() {
+        let mut ui = chat_ui_with_messages();
+        let before = ui.messages.len();
+
+        assert!(!ui.update_delivery_status("not-displayed", DeliveryStatus::Delivered));
+        assert_eq!(ui.messages.len(), before);
     }
 
     #[test]

@@ -163,13 +163,12 @@ impl XMPPClient {
                             "Skipping decryption of our own sent message (device {})",
                             sender_device_id
                         );
-                        // Update status on the local echo; bail if `to` is absent to avoid BareJid::parse("") panic.
-                        if let Some(to_raw) = element.attr("to") {
-                            let recipient_jid = to_raw.split('/').next().unwrap_or(to_raw).to_string();
-                            let mut upd = Message::outgoing_encrypted(msg_id.clone(), recipient_jid, "");
-                            upd.delivery_status = DeliveryStatus::Delivered;
-                            let _ = self.msg_tx.send(crate::models::AppEvent::Chat(upd)).await;
-                        }
+                        // Update status on the local echo without emitting a new bubble.
+                        let upd = crate::models::AppEvent::StatusUpdate {
+                            id: msg_id.clone(),
+                            status: DeliveryStatus::Delivered,
+                        };
+                        let _ = self.msg_tx.send(upd).await;
                         return Ok(());
                     }
                 }
