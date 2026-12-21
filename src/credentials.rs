@@ -23,6 +23,8 @@ pub struct AppSettings {
     pub os_notifications_enabled: bool,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub hide_system_messages: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -152,6 +154,7 @@ mod tests {
 
         assert_eq!(settings.theme, Theme::Dark);
         assert!(!settings.os_notifications_enabled);
+        assert!(!settings.hide_system_messages);
     }
 
     #[test]
@@ -164,6 +167,7 @@ mod tests {
 
         assert_eq!(settings.theme, Theme::Dark);
         assert!(settings.os_notifications_enabled);
+        assert!(!settings.hide_system_messages);
     }
 
     #[test]
@@ -179,6 +183,7 @@ mod tests {
             let settings = AppSettings {
                 os_notifications_enabled: true,
                 theme,
+                ..AppSettings::default()
             };
             save_app_settings_to_path(&path, &settings).unwrap();
 
@@ -207,5 +212,19 @@ mod tests {
         let restored = load_app_settings_from_path(&path).unwrap();
         assert_eq!(restored.theme, Theme::Sepia);
         assert!(restored.os_notifications_enabled);
+    }
+
+    #[test]
+    fn hidden_system_messages_setting_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = AppSettings {
+            hide_system_messages: true,
+            ..AppSettings::default()
+        };
+        save_app_settings_to_path(&path, &settings).unwrap();
+
+        let restored = load_app_settings_from_path(&path).unwrap();
+        assert!(restored.hide_system_messages);
     }
 }

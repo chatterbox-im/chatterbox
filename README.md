@@ -7,10 +7,10 @@ implementing XMPP and OMEMO. It is proudly made with Rust.
 
 ## Project Stats
 
-- Total lines of Rust code: 35222 lines
+- Total lines of Rust code: 35402 lines
   - OMEMO implementation: 16297 lines
   - XMPP integration: 10572 lines
-  - UI and app logic: 8353 lines
+  - UI and app logic: 8533 lines
   - Unsafe Rust: 1 lines
 
 ## Implemented XEPs

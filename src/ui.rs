@@ -124,6 +124,7 @@ pub struct ChatUI {
     resources: HashMap<String, Vec<String>>, // Map of base JID -> resource JIDs
     connection_status: bool,                 // Track XMPP server connection status
     sidebar_hidden: bool,                    // Whether the contacts sidebar is hidden
+    system_messages_hidden: bool,
     message_scroll_offset: StdCell<Option<usize>>, // None = auto-scroll to bottom, Some(n) = n lines scrolled up from bottom
     max_message_scroll: StdCell<usize>,
     keep_scroll_at_top: StdCell<bool>,
@@ -156,7 +157,9 @@ struct ContactRemoveDialog {
 
 // Add this new struct for help dialog
 struct HelpDialog {
-    // No additional state needed for the help dialog
+    scroll: usize,
+    // Set while drawing, since how much can scroll depends on the terminal height.
+    max_scroll: StdCell<usize>,
 }
 
 struct ThemePicker {
@@ -275,6 +278,7 @@ impl ChatUI {
             resources: HashMap::new(),               // Initialize resources map
             connection_status: false,                // Initialize connection status to disconnected
             sidebar_hidden: false,                   // Sidebar visible by default
+            system_messages_hidden: false,
             message_scroll_offset: StdCell::new(None), // Auto-scroll to bottom by default
             max_message_scroll: StdCell::new(0),
             keep_scroll_at_top: StdCell::new(false),
@@ -438,7 +442,10 @@ impl ChatUI {
 
     /// Shows a help dialog with all available shortcuts
     pub fn show_help_dialog(&mut self) {
-        self.help_dialog = Some(HelpDialog {});
+        self.help_dialog = Some(HelpDialog {
+            scroll: 0,
+            max_scroll: StdCell::new(0),
+        });
     }
 
     /// Shows the OMEMO device-trust table dialog (Ctrl+F).
@@ -660,9 +667,23 @@ impl ChatUI {
         }
 
         // Handle help dialog if active
-        if self.help_dialog.is_some() {
-            // Any key press will close the help dialog
-            self.help_dialog = None;
+        if let Some(dialog) = &mut self.help_dialog {
+            let max_scroll = dialog.max_scroll.get();
+            match key.code {
+                // Arrow keys scroll when the dialog doesn't fit the terminal.
+                KeyCode::Up if max_scroll > 0 => dialog.scroll = dialog.scroll.saturating_sub(1),
+                KeyCode::Down if max_scroll > 0 => {
+                    dialog.scroll = (dialog.scroll + 1).min(max_scroll)
+                }
+                KeyCode::PageUp if max_scroll > 0 => {
+                    dialog.scroll = dialog.scroll.saturating_sub(10)
+                }
+                KeyCode::PageDown if max_scroll > 0 => {
+                    dialog.scroll = (dialog.scroll + 10).min(max_scroll)
+                }
+                // Any other key press will close the help dialog
+                _ => self.help_dialog = None,
+            }
             return Ok(None);
         }
 
@@ -894,6 +915,18 @@ impl ChatUI {
             }
             KeyCode::Char('s') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
                 self.sidebar_hidden = !self.sidebar_hidden;
+            }
+            KeyCode::Char('l') | KeyCode::Char('L')
+                if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+            {
+                self.system_messages_hidden = !self.system_messages_hidden;
+                // A system message would be hidden itself, so confirm with a toast.
+                self.show_toast(if self.system_messages_hidden {
+                    "System messages hidden (Ctrl+L to show)"
+                } else {
+                    "System messages shown"
+                });
+                return Ok(Some(crate::commands::UiCommand::ToggleSystemMessages));
             }
             KeyCode::Up => {
                 if let Tab::Contacts = self.active_tab {
@@ -1205,6 +1238,13 @@ impl ChatUI {
             .messages
             .iter()
             .filter(|message| self.message_is_in_active_conversation(message))
+            .filter(|message| {
+                !(self.system_messages_hidden
+                    && matches!(
+                        message.direction,
+                        chatterbox::models::Direction::System { .. }
+                    ))
+            })
             .collect();
         let filtered_owned: Vec<Message> = filtered_messages.into_iter().cloned().collect();
         draw_messages(frame, &filtered_owned, chat_chunks[0], self);
@@ -1300,8 +1340,8 @@ impl ChatUI {
         }
 
         // Draw help dialog if active
-        if let Some(_) = &self.help_dialog {
-            draw_help_dialog(frame, size, theme);
+        if let Some(dialog) = &self.help_dialog {
+            draw_help_dialog(frame, dialog, size, theme);
         }
 
         // Draw device fingerprints dialog if active
@@ -1473,6 +1513,15 @@ impl ChatUI {
     /// Applies a theme, including the saved choice before the first frame is drawn.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Returns whether system messages are hidden from the message list (Ctrl+L).
+    pub fn system_messages_hidden(&self) -> bool {
+        self.system_messages_hidden
+    }
+
+    pub fn set_system_messages_hidden(&mut self, hidden: bool) {
+        self.system_messages_hidden = hidden;
     }
 
     /// Sets the message carbons state shown in the top-right corner.
@@ -2112,32 +2161,7 @@ fn draw_contact_remove_dialog(
     f.render_widget(content_list, inner_area);
 }
 
-fn draw_help_dialog(f: &mut Frame, area: Rect, theme: Theme) {
-    // Calculate popup size and position (centered)
-    let popup_width = 80.min(area.width - 4);
-    let popup_height = 30.min(area.height - 4);
-
-    let popup_x = (area.width - popup_width) / 2;
-    let popup_y = (area.height - popup_height) / 2;
-
-    let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
-
-    // Create popup with border
-    let popup_block = Block::default()
-        .title("Keyboard Shortcuts")
-        .borders(Borders::ALL)
-        .border_style(theme.foreground(Color::Cyan))
-        .style(theme.base_style());
-
-    f.render_widget(Clear, popup_area); // Clear the area first
-    f.render_widget(popup_block, popup_area);
-
-    // Create inner area for content
-    let inner_area = popup_area.inner(Margin {
-        vertical: 1,
-        horizontal: 2,
-    });
-
+fn draw_help_dialog(f: &mut Frame, dialog: &HelpDialog, area: Rect, theme: Theme) {
     // Create the shortcuts list
     let shortcuts = vec![
         ("General", ""),
@@ -2161,6 +2185,7 @@ fn draw_help_dialog(f: &mut Frame, area: Rect, theme: Theme) {
         ("Enter", "Choose selected reply or send composed message"),
         ("↑/↓", "Select a message to quote in a reply"),
         ("Fn+↑/↓", "Scroll message history"),
+        ("Ctrl+L", "Show/hide system messages"),
         ("", ""),
         ("Security", ""),
         ("Ctrl+O", "Toggle OMEMO encryption for current conversation"),
@@ -2174,13 +2199,47 @@ fn draw_help_dialog(f: &mut Frame, area: Rect, theme: Theme) {
             "Force OMEMO device list re-fetch for active contact",
         ),
         ("Ctrl+N", "Toggle OS notifications"),
-        ("", ""),
-        ("Press any key to close this dialog", ""),
     ];
+
+    // Size the popup to its content, scrolling when the terminal is too short.
+    let popup_width = 80.min(area.width.saturating_sub(4));
+    let popup_height = (shortcuts.len() as u16 + 2).min(area.height.saturating_sub(2));
+
+    let popup_x = (area.width - popup_width) / 2;
+    let popup_y = (area.height - popup_height) / 2;
+
+    let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
+
+    // Create inner area for content
+    let inner_area = popup_area.inner(Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let max_scroll = shortcuts.len().saturating_sub(inner_area.height as usize);
+    dialog.max_scroll.set(max_scroll);
+    let scroll = dialog.scroll.min(max_scroll);
+    let hint = if max_scroll > 0 {
+        " ↑/↓ scroll · any other key closes "
+    } else {
+        " Press any key to close "
+    };
+
+    // Create popup with border
+    let popup_block = Block::default()
+        .title("Keyboard Shortcuts")
+        .title_bottom(Line::from(hint).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.foreground(Color::Cyan))
+        .style(theme.base_style());
+
+    f.render_widget(Clear, popup_area); // Clear the area first
+    f.render_widget(popup_block, popup_area);
 
     // Convert the shortcuts to ListItems
     let items: Vec<ListItem> = shortcuts
         .iter()
+        .skip(scroll)
         .map(|(key, desc)| {
             if desc.is_empty() {
                 // If this is a category header or blank line
@@ -3256,6 +3315,95 @@ mod tests {
             input_scroll_and_cursor(&long, Rect::new(0, 0, 12, 3)),
             (8, Position::new(9, 1))
         );
+    }
+
+    #[test]
+    fn help_dialog_scrolls_to_every_shortcut_in_a_short_terminal() {
+        let screen = |ui: &ChatUI, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| ui.draw(frame)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+
+        // Everything fits, so arrow keys close the dialog as before.
+        let mut ui = chat_ui_with_messages();
+        ui.show_help_dialog();
+        let rendered = screen(&ui, 120, 40);
+        for entry in ["Ctrl+S", "Ctrl+L", "Ctrl+N", "Press any key to close"] {
+            assert!(rendered.contains(entry), "{entry} missing");
+        }
+        ui.handle_terminal_event(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+        assert!(ui.help_dialog.is_none());
+
+        // A standard 80x24 terminal is too short, so the dialog scrolls instead.
+        ui.show_help_dialog();
+        let rendered = screen(&ui, 80, 24);
+        assert!(rendered.contains("↑/↓ scroll"));
+        assert!(!rendered.contains("Ctrl+N"));
+        for _ in 0..30 {
+            ui.handle_terminal_event(key(KeyCode::Down, KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(ui.help_dialog.is_some());
+        let rendered = screen(&ui, 80, 24);
+        assert!(rendered.contains("Ctrl+L"));
+        assert!(rendered.contains("Ctrl+N"));
+
+        ui.handle_terminal_event(key(KeyCode::Char('x'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(ui.help_dialog.is_none());
+        assert!(ui.input.value().is_empty());
+
+        ui.show_help_dialog();
+        for (width, height) in [(1, 1), (4, 4), (20, 6)] {
+            screen(&ui, width, height);
+        }
+    }
+
+    #[test]
+    fn ctrl_l_toggles_system_message_visibility() {
+        let rendered = |ui: &ChatUI| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal.draw(|frame| ui.draw(frame)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let mut ui = chat_ui_with_messages();
+        ui.add_message(Message::system("me", "A system message"));
+        ui.input = Input::new("unsent draft".to_string());
+        assert!(rendered(&ui).contains("A system message"));
+
+        for hidden in [true, false] {
+            let command = ui
+                .handle_terminal_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL))
+                .unwrap();
+
+            assert!(matches!(
+                command,
+                Some(crate::commands::UiCommand::ToggleSystemMessages)
+            ));
+            assert_eq!(ui.system_messages_hidden(), hidden);
+            assert_eq!(ui.input.value(), "unsent draft");
+            // The confirmation toast overlaps the message lines, so check it separately.
+            assert_eq!(ui.toasts.len(), 1);
+            ui.toasts.clear();
+            let screen = rendered(&ui);
+            assert_eq!(screen.contains("A system message"), !hidden);
+            assert!(screen.contains("first message"));
+            assert!(screen.contains("second message"));
+        }
     }
 
     #[test]

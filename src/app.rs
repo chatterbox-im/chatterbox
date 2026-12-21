@@ -45,6 +45,7 @@ pub async fn run_app(
     };
     chat_ui.set_os_notifications_enabled(app_settings.os_notifications_enabled);
     chat_ui.set_theme(app_settings.theme);
+    chat_ui.set_system_messages_hidden(app_settings.hide_system_messages);
     // The connection has already tried to enable carbons by this point.
     chat_ui.set_carbons_enabled(xmpp_client.is_carbons_enabled());
 
@@ -1127,6 +1128,16 @@ async fn handle_user_command(
                     "me",
                     &format!("Failed to save notification setting: {}", e),
                 ));
+            }
+        }
+
+        UiCommand::ToggleSystemMessages => {
+            app_settings.hide_system_messages = chat_ui.system_messages_hidden();
+            if let Err(e) = save_app_settings(app_settings) {
+                error!("Failed to save system messages setting: {}", e);
+                chat_ui.show_toast(
+                    "Could not save system messages setting. It will only apply for this session.",
+                );
             }
         }
 

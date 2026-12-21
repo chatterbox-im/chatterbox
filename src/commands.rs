@@ -40,6 +40,8 @@ pub enum UiCommand {
     LoadOlderHistory { contact: String },
     /// User pressed Ctrl-N — toggle OS notifications.
     ToggleOsNotifications,
+    /// User pressed Ctrl-L — show or hide system messages.
+    ToggleSystemMessages,
     /// User confirmed a theme in the picker; apply and persist the choice.
     SetTheme { theme: Theme },
     /// User pressed Ctrl-P — turn XEP-0280 message carbons on or off.
