@@ -1,0 +1,95 @@
+name: Release
+
+# Push a tag like v1.3.1 to build binaries and .deb packages and publish them
+# as a GitHub Release. Can also be run by hand from the Actions tab (artifacts
+# only, no release is created unless the run is for a tag).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    # macOS runners are often unavailable; never let that block a release.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux
+            os: ubuntu-22.04
+            deb: true
+            optional: false
+          - name: aarch64-linux
+            os: ubuntu-22.04-arm
+            deb: true
+            optional: false
+          - name: aarch64-macos
+            os: macos-15
+            deb: false
+            optional: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin chatterbox
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF_TYPE" == "tag" ]] || VERSION="${GITHUB_SHA::7}"
+          PKG="chatterbox-${VERSION}-${{ matrix.name }}"
+          mkdir -p dist "$PKG"
+          cp target/release/chatterbox LICENSE.md README.md "$PKG/"
+          tar czf "dist/${PKG}.tar.gz" "$PKG"
+
+      - name: Build .deb
+        if: matrix.deb
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb --no-build --output dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chatterbox-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    name: Publish release
+    needs: build
+    # Run even if the optional macOS build failed or was never picked up.
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Require Linux builds
+        run: |
+          ls -l dist
+          for f in x86_64-linux.tar.gz aarch64-linux.tar.gz _amd64.deb _arm64.deb; do
+            ls dist/*"$f" >/dev/null 2>&1 || { echo "Missing required file: *$f"; exit 1; }
+          done
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
