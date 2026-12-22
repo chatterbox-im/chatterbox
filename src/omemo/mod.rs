@@ -189,6 +189,12 @@ pub enum OmemoError {
     /// Timeout error
     #[error("Timeout error: {0}")]
     TimeoutError(String),
+
+    /// This exact message was already decrypted by this device (it arrived
+    /// again via a carbon, MAM, or server redelivery).  Not a failure: the
+    /// first copy was already handled and the session is untouched.
+    #[error("Message already processed (duplicate delivery)")]
+    AlreadyDecrypted,
 }
 
 /// Structure for PreKey rotation configuration
@@ -256,11 +262,6 @@ pub struct OmemoManager {
     /// Remote device PreKey IDs captured during session creation:
     /// (jid, device_id) → (signed_pre_key_id, Option<one_time_pre_key_id>, insertion_time)
     pub(crate) remote_prekey_ids: HashMap<(BareJid, DeviceId), (u32, Option<u32>, Instant)>,
-
-    /// Message IDs that have been successfully decrypted. Used to skip duplicate
-    /// decryption attempts when the same OMEMO message arrives both as a direct
-    /// stanza delivery and as a message-carbon copy (e.g. self-messages to als@).
-    pub(crate) recently_decrypted_ids: std::collections::VecDeque<String>,
 
     /// Message IDs whose decryption has already failed. Used to suppress the
     /// carbon copy of a message from also incrementing the failure counter when
@@ -360,7 +361,6 @@ impl OmemoManager {
             pending_trust_restorations: HashSet::new(),
             prekey_ephemeral_keys: HashMap::new(),
             remote_prekey_ids: HashMap::new(),
-            recently_decrypted_ids: std::collections::VecDeque::new(),
             recently_failed_ids: std::collections::VecDeque::new(),
             pubsub,
             #[cfg(test)]
@@ -397,6 +397,7 @@ impl OmemoManager {
         const FAILED_ID_TTL_SECS: u64 = 24 * 3600;
         let (rebuild_pending, prekey_pending, failed_ids) = {
             let storage_guard = manager.storage.lock().await;
+            storage_guard.prune_decrypted_fingerprints(Self::DECRYPTED_FINGERPRINT_TTL_SECS);
             (
                 storage_guard.load_all_rebuild_pending(),
                 storage_guard.load_all_prekey_pending(),
@@ -443,31 +444,9 @@ impl OmemoManager {
         self.storage.clone()
     }
 
-    /// Maximum number of recently-decrypted message IDs to remember (ring buffer).
-    const RECENTLY_DECRYPTED_CAP: usize = 200;
-
-    /// Record that a message was successfully decrypted. Subsequent decryption
-    /// attempts for the same ID (e.g. a carbon copy of a direct delivery) will
-    /// be short-circuited to avoid advancing the ratchet a second time.
-    pub fn mark_message_decrypted(&mut self, msg_id: &str) {
-        if msg_id.is_empty() || msg_id == "unknown" {
-            return;
-        }
-        if !self.recently_decrypted_ids.contains(&msg_id.to_string()) {
-            if self.recently_decrypted_ids.len() >= Self::RECENTLY_DECRYPTED_CAP {
-                self.recently_decrypted_ids.pop_front();
-            }
-            self.recently_decrypted_ids.push_back(msg_id.to_string());
-        }
-    }
-
-    /// Returns `true` if we already successfully decrypted this message ID.
-    pub fn was_message_decrypted(&self, msg_id: &str) -> bool {
-        if msg_id.is_empty() || msg_id == "unknown" {
-            return false;
-        }
-        self.recently_decrypted_ids.contains(&msg_id.to_string())
-    }
+    /// How long fingerprints of decrypted messages are kept for duplicate
+    /// detection.  Covers offline storage and MAM catch-up windows.
+    const DECRYPTED_FINGERPRINT_TTL_SECS: u64 = 30 * 24 * 3600;
 
     /// Maximum number of recently-failed message IDs to remember (ring buffer).
     const RECENTLY_FAILED_CAP: usize = 200;

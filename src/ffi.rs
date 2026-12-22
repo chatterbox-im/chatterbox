@@ -488,6 +488,17 @@ impl ChatterboxClient {
                                     .await;
                             }
                         }
+                        Some(crate::models::AppEvent::StatusUpdate { id, status }) => {
+                            if let Some(ref s) = store {
+                                if let Ok(guard) = s.lock() {
+                                    let _ = guard.update_delivery_status(&id, status);
+                                }
+                            }
+                            let status = format!("{:?}", status).to_lowercase();
+                            let _ = event_tx
+                                .send(FfiEvent::StatusUpdate { msg_id: id, status })
+                                .await;
+                        }
                         Some(crate::models::AppEvent::Toast(_)) => {}
                         Some(crate::models::AppEvent::HistoryPage { .. }) => {}
                         None => {

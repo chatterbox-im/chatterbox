@@ -39,7 +39,7 @@ pub use discovery::ServiceDiscovery;
 pub use presence::*;
 
 // Import models
-use crate::models::{DeliveryStatus, Message, PendingMessage, PresenceEvent};
+use crate::models::{DeliveryStatus, PendingMessage, PresenceEvent};
 
 // Custom namespaces
 pub mod custom_ns {
@@ -173,8 +173,6 @@ impl XMPPClient {
 
     // Update a message's status and notify the UI
     pub async fn update_message_status(&self, msg_id: &str, new_status: DeliveryStatus) {
-        let pending_message;
-
         {
             let mut pending_receipts = self.pending_receipts.lock().await;
             if let Some(pending) = pending_receipts.get_mut(msg_id) {
@@ -182,31 +180,19 @@ impl XMPPClient {
                     "Updating message {} status from {:?} to {:?}",
                     msg_id, pending.status, new_status
                 );
-                pending.status = new_status.clone();
-                pending_message = Some(pending.clone());
+                pending.status = new_status;
             } else {
                 return;
             }
         }
 
-        if let Some(pending) = pending_message {
-            let ui_message = Message {
-                id: pending.id.clone(),
-                sender_id: "me".to_string(),
-                recipient_id: pending.to.clone(),
-                content: pending.content.clone(),
-                timestamp: pending.timestamp,
-                delivery_status: new_status,
-                encrypted: false,
-                direction: crate::models::Direction::Outgoing {
-                    to: crate::jid::BareJid::parse(&pending.to).expect("expected valid JID"),
-                },
-            };
-
-            match self.msg_tx.send(crate::models::AppEvent::Chat(ui_message)).await {
-                Ok(_) => debug!("Sent message status update to UI"),
-                Err(e) => error!("Failed to send message status update to UI: {}", e),
-            }
+        let event = crate::models::AppEvent::StatusUpdate {
+            id: msg_id.to_string(),
+            status: new_status,
+        };
+        match self.msg_tx.send(event).await {
+            Ok(_) => debug!("Sent message status update to UI"),
+            Err(e) => error!("Failed to send message status update to UI: {}", e),
         }
     }
 

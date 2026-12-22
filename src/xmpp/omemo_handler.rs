@@ -163,13 +163,12 @@ impl XMPPClient {
                             "Skipping decryption of our own sent message (device {})",
                             sender_device_id
                         );
-                        // Update status on the local echo; bail if `to` is absent to avoid BareJid::parse("") panic.
-                        if let Some(to_raw) = element.attr("to") {
-                            let recipient_jid = to_raw.split('/').next().unwrap_or(to_raw).to_string();
-                            let mut upd = Message::outgoing_encrypted(msg_id.clone(), recipient_jid, "");
-                            upd.delivery_status = DeliveryStatus::Delivered;
-                            let _ = self.msg_tx.send(crate::models::AppEvent::Chat(upd)).await;
-                        }
+                        // Update status on the local echo without emitting a new bubble.
+                        let upd = crate::models::AppEvent::StatusUpdate {
+                            id: msg_id.clone(),
+                            status: DeliveryStatus::Delivered,
+                        };
+                        let _ = self.msg_tx.send(upd).await;
                         return Ok(());
                     }
                 }
@@ -322,11 +321,6 @@ impl XMPPClient {
                             plaintext.len()
                         );
 
-                        // Record this message ID so that a duplicate delivery (e.g. a
-                        // message-carbon copy of a direct stanza) skips re-decryption
-                        // and avoids double-advancing the ratchet.
-                        omemo_manager_guard.mark_message_decrypted(wire_id);
-
                         // Strip resource from sender JID to get bare JID
                         let sender_bare_jid = from.split('/').next().unwrap_or(from).to_string();
 
@@ -372,6 +366,14 @@ impl XMPPClient {
                                 }
                             }
                         }
+                    }
+                    Err(crate::omemo::OmemoError::AlreadyDecrypted) => {
+                        // Another copy of this message (carbon, MAM, redelivery)
+                        // was already decrypted and shown; nothing to do.
+                        info!(
+                            "Ignoring duplicate delivery of message {} from {}:{}",
+                            wire_id, from, sender_device_id
+                        );
                     }
                     Err(e) => {
                         error!(

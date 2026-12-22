@@ -9,7 +9,7 @@ Chatterbox is a terminal-based XMPP (Extensible Messaging and Presence Protocol)
 The application follows a modular, asynchronous, and event-driven architecture:
 
 *   **Asynchronous:** Built upon the `tokio` runtime, enabling non-blocking I/O for network operations (XMPP) and UI responsiveness.
-*   **Modular:** Code is organized into distinct modules based on functionality (UI, XMPP communication, data models, utilities, credentials, encryption). The XMPP module itself is further subdivided based on specific XMPP Extension Protocols (XEPs).
+*   **Modular:** Code is in distinct modules based on functionality (UI, XMPP communication, data models, utilities, credentials, encryption). The XMPP module itself is further subdivided based on specific XMPP Extension Protocols (XEPs).
 *   **Event-Driven:** The main application loop reacts to events originating from user input (via `crossterm`), the XMPP client (incoming messages, presence changes, receipts), and internal timers (e.g., for typing status).
     The TUI loop blocks on `tokio::select!` instead of continuously polling and redrawing.
 *   **Terminal UI (TUI):** Uses the `ratatui` library (and `crossterm` backend) to render the user interface directly in the terminal.
@@ -84,7 +84,7 @@ The application follows a modular, asynchronous, and event-driven architecture:
 *   **Service Discovery (XEP-0030):** Queries server and peer capabilities on connect.
 *   **OMEMO Encryption (XEP-0384):** End-to-end encryption for messages (implementation details in `omemo/`).
 *   **Local Message Persistence:** SQLite-backed per-account message storage for instant history access offline.
-*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`) that restricts filesystem access to the app's data directories and the network. On Linux, `birdcage` (Landlock + seccomp) is used instead.
+*   **Filesystem Sandbox:** On macOS the process is confined with a Seatbelt profile (via `sandbox-exec`). On Linux, Landlock (filesystem confinement) and seccomp-bpf (syscall denylist) are applied in-place without requiring unprivileged user namespaces.
 
 ## 5. Concurrency and State Management
 
@@ -205,6 +205,9 @@ OMEMO (XEP-0384) is an end-to-end encryption protocol for XMPP based on the Sign
     *   While message content is encrypted, metadata (sender, recipient, timestamp) remains visible to the server.
     *   Users should be aware of these limitations.
 
+*   **Forwarded-Message Sender Validation:**
+    *   Carbons and archive (MAM) results wrap another message whose `from` is only trustworthy if the wrapper comes from our own account. `event_loop.rs` accepts them only when the wrapper's `from` is absent or our own bare JID (`is_from_own_account`); otherwise a third party could make a message appear to come from any contact. Archive results claimed by a pending query are matched by its random `queryid`.
+
 The OMEMO implementation in Chatterbox prioritizes security while maintaining usability. It achieves this by handling the complex cryptographic operations transparently, allowing users to communicate securely without needing to understand the underlying encryption details.
 
 ## 8. Local Message Persistence
@@ -238,6 +241,7 @@ CREATE INDEX idx_messages_contact_ts ON messages (contact_jid, timestamp);
 2. A background MAM catch-up query is issued with `start` set to `newest_local_timestamp + 1`.
 3. Messages arriving from MAM are persisted via `INSERT OR IGNORE`, so duplicates are harmless.
 4. If no local history exists, a full MAM fetch is performed (same as before).
+5. The same OMEMO message can also reach the decryptor more than once (live delivery, carbon, MAM, server redelivery). Only the first copy can advance the Double Ratchet, so `decrypt_message_with_policy` records a SHA-256 fingerprint of each decrypted message (sender + the encrypted key for our device) in the OMEMO store for 30 days, and reports later copies as `OmemoError::AlreadyDecrypted` instead of a "counter too old" failure.
 
 ### 8.4 Design Decisions
 
@@ -259,7 +263,7 @@ With ~35 `Message` construction sites across 10+ files, manual struct literal co
 
 ### 9.2 Factory Functions
 
-`Message` provides six factory constructors in `models.rs` that enforce correct field invariants by construction:
+`Message` provides five factory constructors in `models.rs` that enforce correct field invariants by construction:
 
 | Factory | `sender_id` | `encrypted` | `delivery_status` | Use case |
 |---------|-------------|-------------|-------------------|----------|
@@ -268,13 +272,15 @@ With ~35 `Message` construction sites across 10+ files, manual struct literal co
 | `incoming_encrypted()` | sender JID | `true` | `Delivered` | Receiving an OMEMO message |
 | `incoming_plaintext()` | sender JID | `false` | `Delivered` | Receiving a plaintext message |
 | `system()` | `"system"` | `false` | `Delivered` | Notifications, key verification prompts |
-| `delivery_update()` | `"me"` | caller-specified | caller-specified | Status updates (Sending→Delivered) |
+
+Status changes to an already-sent message (send confirmation, XEP-0184 receipts, own-device carbon/MAM echoes) are not `Message`s: they travel as `AppEvent::StatusUpdate { id, status }`, which only updates an existing message by ID (in the UI and via `MessageStore::update_delivery_status`) and never creates one. A receipt arriving long after sending therefore cannot show up as a new message.
 
 ### 9.3 Design Rules
 
 *   **Production code** must use factory functions for all `Message` creation.
 *   **Test code** may use struct literals to test specific field combinations.
-*   **`delivery_status` overrides** are allowed via mutation after construction (e.g., carbon echoes set `Delivered` instead of the factory's default `Sent`).
+*   **`delivery_status` overrides** are allowed via mutation after construction (e.g., the TUI's local echo starts as `Sending`).
+*   **One ID per outgoing message:** the TUI generates the ID when Enter is pressed, uses it for the local echo, and passes it to `send_message_with_id` / `send_plaintext_message_with_id` as the wire and origin-id. The send path's confirmed copy (same ID) updates the echo, including its `encrypted` flag, and is what gets persisted.
 *   Fields remain `pub` — the factories are a convention enforced by code review, not the type system. A future improvement could make fields private and add accessor methods.
 
 ### 9.4 Coverage
@@ -300,7 +306,7 @@ The current `main.rs` path uses `XMPPClient`, `transport.rs`, and `event_loop.rs
 
 ## 11. Sandbox File-Access Policy
 
-The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. Both platforms use a re-exec model: the parent process sets a marker env-var and spawns itself under the sandbox, then exits with the child's status. Set `CHATTERBOX_NO_SANDBOX=1` to disable.
+The sandbox is installed at startup (before the async runtime) via `src/sandbox.rs`. On macOS it uses a re-exec model: the parent process sets a marker env-var and spawns itself under `sandbox-exec`, then exits with the child's status. On Linux it applies Landlock and seccomp-bpf in-place while single-threaded so all Tokio worker threads inherit the restrictions, without requiring unprivileged user namespaces. If Linux setup fails, the app does not start unconfined. Use `--no-sandbox` or set `CHATTERBOX_NO_SANDBOX=1` to opt out.
 
 ### Read-only paths
 
@@ -312,7 +318,7 @@ These paths are accessible for reading but not writing:
 | `/System`, `/Library`, `/Applications` | macOS frameworks and shared resources |
 | `/private/etc`, `/private/var` | DNS config, shared caches, temp metadata |
 | `/dev` | Device nodes (metadata only; `/dev/tty` and `/dev/null` get read+write, see below) |
-| `/usr/lib`, `/lib`, `/lib64`, `/usr/share`, `/etc`, `/proc`, `/sys`, `/run/systemd/resolve` | Linux equivalents of the above |
+| `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/share`, `/proc/self`, `/sys`, `/run/systemd/resolve`, specific `/etc/*` files (TLS/CA bundles, DNS/NSS, `ld.so.cache`, timezone, `terminfo`, `passwd`) | Linux equivalents (shared libraries, TLS/DNS config, own procfs entry; rest of `/etc` is blocked) |
 | The app binary's own directory | Required by the dynamic linker and backtrace support |
 
 ### Read+write paths
@@ -324,7 +330,7 @@ These paths are accessible for both reading and writing:
 | `~/.config/chatterbox/` (macOS: `~/Library/Application Support/chatterbox/`) | Credentials (`credentials.json`), app settings (`settings.json`) |
 | `~/.local/share/chatterbox/` (macOS: `~/Library/Application Support/chatterbox/`) | OMEMO keys, session state, device identity, local message database |
 | `--omemo-dir <path>` (if supplied) | Custom OMEMO storage directory passed on the command line |
-| `$TMPDIR` / `/tmp` | Temporary files used by Tokio and Rust's standard library |
+| `$XDG_RUNTIME_DIR/chatterbox/tmp` (Linux; fallback: per-run `0700` dir in `/tmp`) / `$TMPDIR/chatterbox` (macOS) | Private ephemeral temp dir (`TMPDIR` / `SQLITE_TMPDIR`); shared `/tmp` is not exposed |
 | `/dev/tty`, `/dev/null` | Terminal raw-mode I/O (`crossterm` opens `/dev/tty` O_RDWR) |
 
 ### What is blocked
@@ -335,4 +341,4 @@ Everything not listed above is denied. In practice this means:
 *   Other applications' config and data directories
 *   The filesystem root and any removable or network volumes
 
-Network access is permitted without restriction on both platforms (TCP/UDP) so that XMPP and DNS can work.
+Outbound network access is permitted on both platforms (TCP/UDP) so that XMPP and DNS can work. On Linux (Landlock ABI v4+), inbound TCP listening (`BindTcp`) is blocked.

@@ -4,6 +4,8 @@
 
 use chatterbox::omemo::storage::TrustLevel;
 
+use crate::credentials::Theme;
+
 /// Every action the UI can request of the application layer.
 /// Produced by `ChatUI::handle_terminal_event`; consumed by `handle_user_command`.
 /// An exhaustive `match` in the consumer means adding a new action requires
@@ -13,17 +15,16 @@ pub enum UiCommand {
     /// Exit the event loop after quit confirmation or Ctrl+C.
     Quit,
     /// User pressed Enter with text in the input box (OMEMO-encrypted path).
-    SendMessage { to: String, body: String },
+    /// `id` is the local echo's ID and is used as the wire/origin ID.
+    SendMessage { id: String, to: String, body: String },
     /// User typed `/plain <body>` — send without encryption.
-    SendPlainMessage { to: String, body: String },
+    SendPlainMessage { id: String, to: String, body: String },
     /// User accepted a key-verification prompt.
     KeyAccepted { contact: String },
     /// User rejected a key-verification prompt.
     KeyRejected { contact: String },
     /// User toggled a per-device trust flag in the fingerprints dialog.
     SetDeviceTrust { jid: String, device_id: u32, level: TrustLevel },
-    /// User pressed Ctrl-T — toggle trust for all devices of the active contact.
-    ToggleOmemoTrust { contact: String },
     /// User pressed Ctrl-F — show the device-fingerprints dialog.
     ShowDeviceFingerprints,
     /// User pressed Ctrl-A — show the add-contact dialog.
@@ -40,6 +41,10 @@ pub enum UiCommand {
     LoadOlderHistory { contact: String },
     /// User pressed Ctrl-N — toggle OS notifications.
     ToggleOsNotifications,
+    /// User pressed Ctrl-L — show or hide system messages.
+    ToggleSystemMessages,
+    /// User confirmed a theme in the picker; apply and persist the choice.
+    SetTheme { theme: Theme },
     /// User pressed Ctrl-P — turn XEP-0280 message carbons on or off.
     ToggleCarbons,
     /// Re-fetch OMEMO device list for the active contact.

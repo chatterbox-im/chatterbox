@@ -7,11 +7,11 @@ implementing XMPP and OMEMO. It is proudly made with Rust.
 
 ## Project Stats
 
-- Total lines of Rust code: 34159 lines
-  - OMEMO implementation: 16162 lines
-  - XMPP integration: 10484 lines
-  - UI and app logic: 7513 lines
-  - Unsafe Rust: 0 lines
+- Total lines of Rust code: 35480 lines
+  - OMEMO implementation: 16297 lines
+  - XMPP integration: 10550 lines
+  - UI and app logic: 8633 lines
+  - Unsafe Rust: 1 lines
 
 ## Implemented XEPs
 
@@ -49,6 +49,9 @@ Run the following command to build the project:
    ```bash
    cargo build && cargo run
    ```
+
+Debug builds log to `~/Library/Application Support/chatterbox/chatterbox.log` on macOS, 
+and `~/.local/share/chatterbox/chatterbox.log`) on Linux.
 
 ## Architecture and Implementation
 

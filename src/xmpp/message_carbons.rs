@@ -335,10 +335,11 @@ impl super::XMPPClient {
             // Update the delivery status on the already-displayed local echo using the
             // canonical id (origin-id preferred). Don't emit a new bubble.
             if let Some(id) = super::canonical_msg_id(message) {
-                let recipient_jid = to.split('/').next().unwrap_or(to).to_string();
-                let mut upd = Message::outgoing_encrypted(id, recipient_jid, "");
-                upd.delivery_status = DeliveryStatus::Delivered;
-                let _ = self.msg_tx.send(crate::models::AppEvent::Chat(upd)).await;
+                let upd = crate::models::AppEvent::StatusUpdate {
+                    id,
+                    status: DeliveryStatus::Delivered,
+                };
+                let _ = self.msg_tx.send(upd).await;
             }
             return Ok(());
         }
@@ -415,27 +416,13 @@ impl super::XMPPClient {
 
         debug!("Decrypting carbon from sender JID: {}", sender_jid);
 
-        // Deduplication: if the same OMEMO message was already successfully decrypted
-        // by the direct-delivery handler (which runs concurrently), skip re-decryption
-        // here. Advancing the Double Ratchet twice for the same message would corrupt
-        // the session state and cause subsequent MAC verification failures.
+        // If the direct-delivery handler already failed for this message ID,
+        // skip retrying here.  Attempting again would increment the failure
+        // counter a second time for a single problematic message, which
+        // triggers a premature session reset after only one bad message.
         let msg_id = message.attr("id").unwrap_or("unknown");
         {
             let manager = omemo_manager.lock().await;
-            if manager.was_message_decrypted(msg_id) {
-                debug!(
-                    "Skipping carbon decryption for already-decrypted message {} from {}:{}",
-                    msg_id, sender_jid, sender_device_id
-                );
-                let can_id = super::canonical_msg_id(message);
-                return self
-                    .send_carbon_to_ui(from, to, is_sent, can_id.as_deref(), "", true)
-                    .await;
-            }
-            // If the direct-delivery handler already failed for this message ID,
-            // skip retrying here.  Attempting again would increment the failure
-            // counter a second time for a single problematic message, which
-            // triggers a premature session reset after only one bad message.
             if manager.was_message_failed(msg_id) {
                 debug!(
                     "Skipping carbon decryption for already-failed message {} from {}:{}",
@@ -477,11 +464,18 @@ impl super::XMPPClient {
                 .decrypt_message(&sender_jid, DeviceId::from(sender_device_id), &omemo_message)
                 .await
             {
-                Ok(content) => {
-                    // Record the ID so a future duplicate (direct delivery racing
-                    // ahead of this carbon) does not re-decrypt the same message.
-                    manager.mark_message_decrypted(msg_id);
-                    content
+                Ok(content) => content,
+                Err(crate::omemo::OmemoError::AlreadyDecrypted) => {
+                    // The direct delivery of this message was already decrypted
+                    // (decryption detects duplicates itself, under this lock).
+                    debug!(
+                        "Skipping carbon for already-decrypted message {} from {}:{}",
+                        msg_id, sender_jid, sender_device_id
+                    );
+                    let can_id = super::canonical_msg_id(message);
+                    return self
+                        .send_carbon_to_ui(from, to, is_sent, can_id.as_deref(), "", true)
+                        .await;
                 }
                 Err(e) => {
                     error!("Failed to decrypt OMEMO carbon message: {}", e);

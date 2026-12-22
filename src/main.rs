@@ -16,41 +16,6 @@ mod ui;
 mod utils;
 mod instance_lock;
 
-/// Checks whether the Linux kernel supports Landlock sandboxing.
-/// Tries multiple detection methods: sysfs, /proc/config.gz, and kernel version.
-#[cfg(target_os = "linux")]
-fn landlock_supported() -> bool {
-    // Method 1: Check /proc/sys/kernel/landlock (sysfs) — most reliable.
-    if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/landlock") {
-        if content.trim().parse::<u32>().is_ok() {
-            return true;
-        }
-    }
-
-    // Method 2: Check /proc/config.gz for CONFIG_LANDLOCK=y
-    if let Ok(content) = std::fs::read_to_string("/proc/config.gz") {
-        if content.contains("CONFIG_LANDLOCK=y") || content.contains("CONFIG_LANDLOCK=full") {
-            return true;
-        }
-    }
-
-    // Method 3: Parse kernel version from /proc/version as a fallback.
-    if let Ok(version_content) = std::fs::read_to_string("/proc/version") {
-        if let Some(pos) = version_content.find("Linux ") {
-            let kernel_str = &version_content[pos + 6..];
-            if let Some((major, minor)) = kernel_str.split_once('.') {
-                if let (Ok(major), Ok(minor)) = (major.parse::<usize>(), minor.parse::<usize>()) {
-                    if major > 5 || (major == 5 && minor >= 13) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    false
-}
-
 use crate::credentials::{load_credentials, save_credentials, Credentials};
 use chatterbox::xmpp::XMPPClient;
 
@@ -118,19 +83,49 @@ fn prompt_credentials() -> (String, String, String) {
 
 fn main() -> Result<()> {
     // The startup sandbox must be installed BEFORE any async runtime spawns
-    // worker threads: birdcage's Linux backend (Landlock/seccomp) panics if
-    // `Sandbox::spawn` is called from a multi-threaded process. `#[tokio::main]`
-    // would start those threads before our code runs, so we keep this prologue
-    // single-threaded and drive the tokio runtime manually afterwards.
+    // worker threads: on Linux, Landlock and seccomp apply to the calling
+    // thread and are inherited by all subsequently spawned threads.
+    // `#[tokio::main]` would start worker threads before our code runs, so we
+    // keep this prologue single-threaded and drive the tokio runtime manually.
+
+    // Hidden self-test mode exercised by `tests/sandbox_selftest.rs`.
+    if env::var_os("CHATTERBOX_SANDBOX_SELFTEST").is_some() {
+        let allow = PathBuf::from(
+            env::var_os("CHATTERBOX_ST_ALLOW")
+                .expect("CHATTERBOX_ST_ALLOW must be set in selftest mode"),
+        );
+        let denied = PathBuf::from(
+            env::var_os("CHATTERBOX_ST_DENIED")
+                .expect("CHATTERBOX_ST_DENIED must be set in selftest mode"),
+        );
+        // Optional second denied path, e.g. a file in a sibling of the private
+        // tmp dir (regression test for the $TMPDIR read leak via /private/var).
+        let denied2 = env::var_os("CHATTERBOX_ST_DENIED2").map(PathBuf::from);
+        let _sandbox_guard = sandbox::install_and_reexec(&[allow.clone()], false);
+
+        let denied_blocked = std::fs::read(&denied).is_err();
+        let probe = allow.join("probe.txt");
+        let allowed_ok = std::fs::write(&probe, b"ok").is_ok()
+            && std::fs::read(&probe).map(|b| b == b"ok").unwrap_or(false)
+            && std::fs::remove_file(&probe).is_ok();
+
+        println!("DENIED_READ_BLOCKED={denied_blocked}");
+        if let Some(path) = &denied2 {
+            println!("DENIED_READ_BLOCKED2={}", std::fs::read(path).is_err());
+        }
+        println!("ALLOWED_RW_OK={allowed_ok}");
+        std::process::exit(0);
+    }
 
     // Parse command line arguments FIRST
     let args = Args::parse();
 
     // Enable the startup sandbox as early as possible, before we open any files
     // or sockets. This confines the process to its own data directories plus the
-    // network; the rest of the user's home becomes unreadable. On the first run
-    // this re-execs a sandboxed copy of ourselves and does not return here.
-    {
+    // network; the rest of the user's home becomes unreadable. On macOS this
+    // re-execs a sandboxed copy of ourselves and does not return here; on Linux
+    // it applies Landlock + seccomp in-place.
+    let _sandbox_guard = {
         let mut allow_dirs: Vec<PathBuf> = Vec::new();
         if let Some(dir) = dirs::config_dir() {
             allow_dirs.push(dir.join("chatterbox"));
@@ -141,7 +136,7 @@ fn main() -> Result<()> {
         if let Some(ref dir) = args.omemo_dir {
             allow_dirs.push(dir.clone());
         }
-        // The sandbox canonicalises these paths, so they must exist first.
+        // Landlock / Seatbelt require these paths to exist before installing rules.
         allow_dirs.retain(|d| match std::fs::create_dir_all(d) {
             Ok(_) => true,
             Err(e) => {
@@ -152,33 +147,8 @@ fn main() -> Result<()> {
         allow_dirs.sort();
         allow_dirs.dedup();
 
-        // On Linux, check if the kernel supports Landlock before attempting to sandbox.
-        // If not supported, exit with a clear message rather than failing silently.
-        let sandbox_disabled = args.no_sandbox || std::env::var_os("CHATTERBOX_NO_SANDBOX").is_some();
-
-        #[cfg(target_os = "linux")]
-        {
-            if sandbox_disabled {
-                // User explicitly disabled sandbox — skip entirely.
-                sandbox::install_and_reexec(&allow_dirs, false);
-            } else if !landlock_supported() {
-                eprintln!("chatterbox: ERROR — Linux kernel does not support Landlock sandboxing.");
-                eprintln!("  Required: CONFIG_LANDLOCK=y and kernel >= 5.13.");
-                eprintln!("  This can happen in containers (Docker, WSL) or minimal kernels.");
-                eprintln!("  Workaround: use --no-sandbox to run without filesystem isolation,");
-                eprintln!("  or set CHATTERBOX_NO_SANDBOX=1.");
-                std::process::exit(1);
-            } else {
-                // Landlock available — install sandbox.
-                sandbox::install_and_reexec(&allow_dirs, true);
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            sandbox::install_and_reexec(&allow_dirs, sandbox_disabled);
-        }
-    }
+        sandbox::install_and_reexec(&allow_dirs, args.no_sandbox)
+    };
 
     // Ensure only a single instance of Chatterbox runs per data directory
     let _instance_lock = if !args.allow_multiple_instances {

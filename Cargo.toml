@@ -3,6 +3,20 @@ name = "chatterbox"
 version = "1.3.0"
 edition = "2021"
 default-run = "chatterbox"
+description = "Secure terminal chat client implementing XMPP and OMEMO"
+license = "MIT"
+repository = "https://github.com/chatterbox-im/chatterbox"
+readme = "README.md"
+
+[package.metadata.deb]
+maintainer = "Adrian L. Shaw"
+section = "net"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/chatterbox", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/chatterbox/README.md", "644"],
+]
 
 [[bin]]
 name = "uniffi-bindgen"
@@ -75,7 +89,9 @@ proptest = "1"
 [build-dependencies]
 regex = "1.11.1"
 
-# Linux uses birdcage (Landlock + seccomp); macOS uses a hand-written Seatbelt
-# profile via sandbox_init directly (see src/sandbox.rs).
+# Linux uses Landlock + seccomp (in-place, no unprivileged user namespaces);
+# macOS uses a hand-written Seatbelt profile via sandbox-exec (see src/sandbox.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-birdcage = "0.8.1"
+landlock = "0.4.8"
+libc = "0.2"
+seccompiler = "0.4"

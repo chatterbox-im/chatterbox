@@ -147,6 +147,18 @@ impl super::XMPPClient {
 
     /// Send a message to a recipient with delivery receipt support
     pub async fn send_message_with_receipt(&self, recipient: &str, content: &str) -> Result<()> {
+        self.send_plaintext_message_with_id(recipient, content, &Uuid::new_v4().to_string())
+            .await
+    }
+
+    /// Like `send_message_with_receipt` but uses a specific message ID, so the
+    /// caller's local echo and the eventual receipt refer to the same message.
+    pub async fn send_plaintext_message_with_id(
+        &self,
+        recipient: &str,
+        content: &str,
+        msg_id: &str,
+    ) -> Result<()> {
         let stanza_tx = self.stanza_tx.as_ref().ok_or_else(|| {
             error!("XMPP client not initialized when trying to send message");
             anyhow::anyhow!("XMPP client not initialized")
@@ -159,7 +171,7 @@ impl super::XMPPClient {
             }
         };
 
-        let msg_id = Uuid::new_v4().to_string();
+        let msg_id = msg_id.to_string();
         info!(
             "Preparing to send message to {} with ID: {}",
             recipient, msg_id
@@ -289,8 +301,6 @@ impl super::XMPPClient {
         msg_tx: tokio::sync::mpsc::Sender<crate::models::AppEvent>,
     ) {
         // Update the status in our tracking map
-        let pending_message;
-
         {
             let mut pending_receipts_lock = pending_receipts.lock().await;
             if let Some(pending) = pending_receipts_lock.get_mut(msg_id) {
@@ -298,8 +308,7 @@ impl super::XMPPClient {
                     "Updating message {} status from {:?} to {:?}",
                     msg_id, pending.status, new_status
                 );
-                pending.status = new_status.clone();
-                pending_message = Some(pending.clone());
+                pending.status = new_status;
             } else {
                 debug!("Tried to update status for unknown message ID: {}", msg_id);
                 return;
@@ -317,25 +326,16 @@ impl super::XMPPClient {
             }
         }
 
-        // If we found and updated the message, send an update to the UI
-        if let Some(pending) = pending_message {
-            // Create a new message with the updated status for the UI
-            let ui_message = Message::delivery_update(
-                pending.id.clone(),
-                pending.to.clone(),
-                pending.content.clone(),
-                new_status,
-                false,
-            );
-
-            // Send to UI
-            match msg_tx.send(crate::models::AppEvent::Chat(ui_message)).await {
-                Ok(_) => debug!("Sent message status update to UI from background handler"),
-                Err(e) => error!(
-                    "Failed to send message status update to UI from background handler: {}",
-                    e
-                ),
-            }
+        let event = crate::models::AppEvent::StatusUpdate {
+            id: msg_id.to_string(),
+            status: new_status,
+        };
+        match msg_tx.send(event).await {
+            Ok(_) => debug!("Sent message status update to UI from background handler"),
+            Err(e) => error!(
+                "Failed to send message status update to UI from background handler: {}",
+                e
+            ),
         }
     }
 }
@@ -375,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_receipt_updates_pending() {
         let pending = Arc::new(TokioMutex::new(HashMap::new()));
-        let (msg_tx, _msg_rx) = tokio::sync::mpsc::channel(10);
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel(10);
 
         // Insert a pending receipt
         {
@@ -402,6 +402,15 @@ mod tests {
         // The pending receipt should be removed
         let p = pending.lock().await;
         assert!(!p.contains_key("msg-42"));
+
+        // The UI gets a status-only update, never a new chat message
+        match msg_rx.try_recv() {
+            Ok(crate::models::AppEvent::StatusUpdate { id, status }) => {
+                assert_eq!(id, "msg-42");
+                assert_eq!(status, DeliveryStatus::Delivered);
+            }
+            other => panic!("expected StatusUpdate, got {:?}", other),
+        }
     }
 
     #[tokio::test]

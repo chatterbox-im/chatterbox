@@ -13,7 +13,7 @@ use crate::{
     ui::ChatUI,
 };
 use chatterbox::{
-    models::{AppEvent, Message, PresenceEvent},
+    models::{AppEvent, DeliveryStatus, Message, PresenceEvent},
     omemo::device_id::DeviceId,
     storage::MessageStore,
     xmpp::message_archive::MAMQueryOptions,
@@ -44,6 +44,8 @@ pub async fn run_app(
         }
     };
     chat_ui.set_os_notifications_enabled(app_settings.os_notifications_enabled);
+    chat_ui.set_theme(app_settings.theme);
+    chat_ui.set_system_messages_hidden(app_settings.hide_system_messages);
     // The connection has already tried to enable carbons by this point.
     chat_ui.set_carbons_enabled(xmpp_client.is_carbons_enabled());
 
@@ -838,6 +840,16 @@ fn process_incoming_message(chat_ui: &mut ChatUI, event: AppEvent, store: Option
         AppEvent::KeyVerifyRequest { sender, fingerprint, device_id } => {
             handle_new_omemo_key(chat_ui, &sender, &fingerprint, device_id.as_ref().map(|id| id.to_string()).as_deref());
         }
+        AppEvent::StatusUpdate { id, status } => {
+            if !chat_ui.update_delivery_status(&id, status) {
+                debug!("Status update for message {} not currently displayed", id);
+            }
+            if let Some(s) = store {
+                if let Err(e) = s.update_delivery_status(&id, status) {
+                    error!("Failed to persist delivery status for {}: {}", id, e);
+                }
+            }
+        }
         AppEvent::Chat(message) => {
             chat_ui.add_message(message.clone());
             if message.sender_id != "system" {
@@ -987,32 +999,22 @@ async fn handle_user_command(
     match cmd {
         UiCommand::Quit => {}
 
-        UiCommand::SendPlainMessage { to, body } => {
+        UiCommand::SendPlainMessage { id, to, body } => {
             warn!("⚠️ SENDING UNENCRYPTED MESSAGE to {} ({} bytes)", to, body.len());
-            match xmpp_client.send_message_with_receipt(&to, &body).await {
-                Ok(_) => {
-                    chat_ui.add_message(Message::outgoing_plaintext(
-                        uuid::Uuid::new_v4().to_string(),
-                        to,
-                        body,
-                    ));
-                }
-                Err(e) => error!("Failed to send plaintext message: {}", e),
+            if let Err(e) = xmpp_client.send_plaintext_message_with_id(&to, &body, &id).await {
+                error!("Failed to send plaintext message: {}", e);
+                chat_ui.update_delivery_status(&id, DeliveryStatus::Failed);
             }
         }
 
-        UiCommand::SendMessage { to, body } => {
+        UiCommand::SendMessage { id, to, body } => {
             handle_send_message(
-                chat_ui, terminal, xmpp_client, &to, &body, last_state_sent, store,
+                chat_ui, terminal, xmpp_client, &id, &to, &body, last_state_sent,
             ).await?;
         }
 
         UiCommand::ShowDeviceFingerprints => {
             handle_show_device_fingerprints(chat_ui, terminal, xmpp_client).await;
-        }
-
-        UiCommand::ToggleOmemoTrust { contact } => {
-            handle_toggle_omemo_trust(chat_ui, terminal, xmpp_client, &contact).await;
         }
 
         UiCommand::SetDeviceTrust { jid, device_id, level } => {
@@ -1130,6 +1132,25 @@ async fn handle_user_command(
                     "me",
                     &format!("Failed to save notification setting: {}", e),
                 ));
+            }
+        }
+
+        UiCommand::ToggleSystemMessages => {
+            app_settings.hide_system_messages = chat_ui.system_messages_hidden();
+            if let Err(e) = save_app_settings(app_settings) {
+                error!("Failed to save system messages setting: {}", e);
+                chat_ui.show_toast(
+                    "Could not save system messages setting. It will only apply for this session.",
+                );
+            }
+        }
+
+        UiCommand::SetTheme { theme } => {
+            chat_ui.set_theme(theme);
+            app_settings.theme = theme;
+            if let Err(e) = save_app_settings(app_settings) {
+                error!("Failed to save theme setting: {}", e);
+                chat_ui.show_toast("Could not save theme. It will only apply for this session.");
             }
         }
     }
@@ -1265,40 +1286,6 @@ async fn handle_show_device_fingerprints(
             chat_ui.add_message(create_system_message(
                 "me",
                 "Timed out while retrieving device IDs",
-            ));
-        }
-    }
-}
-
-async fn handle_toggle_omemo_trust(
-    chat_ui: &mut ChatUI,
-    terminal: &mut crate::ui::Terminal<crate::ui::CrosstermBackend<io::Stdout>>,
-    xmpp_client: &mut XMPPClient,
-    recipient: &str,
-) {
-    info!("Toggling OMEMO trust for {}", recipient);
-    chat_ui.add_message(create_system_message(
-        recipient,
-        "Toggling trust status for all OMEMO devices...",
-    ));
-    let _ = terminal.draw(|f| chat_ui.draw(f));
-
-    match xmpp_client.toggle_omemo_trust(recipient).await {
-        Ok(is_now_trusted) => {
-            let status_msg = if is_now_trusted {
-                format!("All OMEMO devices for {} are now TRUSTED", recipient)
-            } else {
-                format!("All OMEMO devices for {} are now UNTRUSTED", recipient)
-            };
-            chat_ui.remove_last_message();
-            chat_ui.add_message(create_system_message(recipient, &status_msg));
-        }
-        Err(e) => {
-            error!("Failed to toggle OMEMO trust: {}", e);
-            chat_ui.remove_last_message();
-            chat_ui.add_message(create_system_message(
-                recipient,
-                &format!("Failed to toggle OMEMO trust: {}", e),
             ));
         }
     }
@@ -1593,14 +1580,17 @@ async fn handle_refetch_omemo(chat_ui: &mut ChatUI, xmpp_client: &mut XMPPClient
     }
 }
 
+/// Sends a message whose local echo (with ID `msg_id`) is already on screen.
+/// The send path emits the confirmed copy under the same ID, which updates the
+/// echo and is what gets persisted; receipts then update it by ID.
 async fn handle_send_message(
     chat_ui: &mut ChatUI,
     terminal: &mut crate::ui::Terminal<crate::ui::CrosstermBackend<io::Stdout>>,
     xmpp_client: &mut XMPPClient,
+    msg_id: &str,
     recipient: &str,
     content: &str,
     last_state_sent: &mut Option<TypingStatus>,
-    store: Option<&MessageStore>,
 ) -> Result<()> {
     chat_ui.add_message(create_system_message(recipient, "Sending message..."));
     *last_state_sent = None;
@@ -1613,35 +1603,22 @@ async fn handle_send_message(
     let prepared_content = prepare_message_for_sending(chat_ui, recipient, content);
 
     let send_result = if chat_ui.is_omemo_enabled() {
-        xmpp_client.send_message(recipient, &prepared_content).await
+        xmpp_client
+            .send_message_with_id(recipient, &prepared_content, msg_id)
+            .await
     } else {
         xmpp_client
-            .send_message_with_receipt(recipient, &prepared_content)
+            .send_plaintext_message_with_id(recipient, &prepared_content, msg_id)
             .await
     };
 
     match send_result {
         Ok(_) => {
             chat_ui.remove_last_message();
-            let message_id = uuid::Uuid::new_v4().to_string();
-            let message = if chat_ui.is_omemo_enabled() {
-                Message::outgoing_encrypted(message_id.clone(), recipient.to_string(), content.to_string())
-            } else {
-                Message::outgoing_plaintext(message_id.clone(), recipient.to_string(), content.to_string())
-            };
-            chat_ui.add_message(message.clone());
-            // Persist outgoing message locally
-            if let Some(s) = store {
-                if let Err(e) = s.store_message(&message) {
-                    error!("Failed to persist outgoing message: {}", e);
-                }
-            }
-            if let Err(e) = xmpp_client.store_message_id(recipient, &message_id).await {
-                error!("Failed to store message ID for tracking: {}", e);
-            }
         }
         Err(e) => {
             chat_ui.remove_last_message();
+            chat_ui.update_delivery_status(msg_id, DeliveryStatus::Failed);
             chat_ui.add_message(create_system_message(
                 recipient,
                 &format!("Error sending message: {}", e),
