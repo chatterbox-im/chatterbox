@@ -1,6 +1,8 @@
 name: CI
 
-on: workflow_dispatch
+on:
+  push:
+  workflow_dispatch:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
